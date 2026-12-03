@@ -1,0 +1,436 @@
+# -*- coding: utf-8 -*-
+"""
+ПИЗДУНАЙ — ТГ-бот: пиздабол + ИИ-ассистент с памятью.
+Мозг: niceai.rest glm-5.4 (текст + vision).
+В личке отвечает на всё. В группах — только на триггеры:
+  'пиздун', '@pizdunai_bot', реплай на его сообщение.
+Ведёт базу участников чата и последние сообщения (контекст).
+Память: SQLite — факты о юзерах.
+"""
+import asyncio, base64, io, json, os, re, sqlite3, sys, time
+import urllib.request
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode, ChatType
+from aiogram.types import Message
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE, 'memory.db')
+CFG_PATH = os.path.join(BASE, 'config.json')
+
+CFG = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
+BOT_TOKEN = os.environ.get('BOT_TOKEN') or CFG.get('bot_token') or ''
+API_BASE = os.environ.get('API_BASE') or CFG.get('api_base', 'https://api.niceai.rest/v1')
+API_KEY = os.environ.get('API_KEY') or CFG.get('api_key') or ''
+TEXT_MODEL = os.environ.get('TEXT_MODEL') or CFG.get('text_model', 'glm-5.4')
+VISION_MODEL = os.environ.get('VISION_MODEL') or CFG.get('vision_model', 'glm-5.4')
+BOT_USERNAME = (CFG.get('bot_username') or 'pizdunai_bot').lower()
+BOT_ID = CFG.get('bot_id') or 9125591967
+
+if not BOT_TOKEN:
+    print('=== НЕТ ТОКЕНА. Впиши bot_token в config.json и перезапусти. ===')
+    sys.exit(1)
+
+# ---------------- LLM ----------------
+def chat(messages, temperature=0.9, max_tokens=1500):
+    body = json.dumps({'model': TEXT_MODEL, 'messages': messages,
+                       'temperature': temperature, 'max_tokens': max_tokens}).encode('utf-8')
+    req = urllib.request.Request(API_BASE + '/chat/completions', data=body,
+                                 headers={'Content-Type': 'application/json',
+                                          'Authorization': 'Bearer ' + API_KEY,
+                                          'User-Agent': 'Mozilla/5.0'})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        d = json.loads(r.read().decode('utf-8'))
+    return (d['choices'][0]['message'].get('content') or '').strip()
+
+def vision(jpeg_bytes, prompt):
+    b64 = base64.b64encode(jpeg_bytes).decode()
+    messages = [{'role': 'user', 'content': [
+        {'type': 'text', 'text': prompt},
+        {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + b64}},
+    ]}]
+    try:
+        return chat(messages, temperature=0.6, max_tokens=500)
+    except Exception as e:
+        print('[vision]', e, flush=True)
+        return None
+
+# ---------------- память ----------------
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db.execute('''CREATE TABLE IF NOT EXISTS facts(
+    user_id INTEGER, fact TEXT, added_at REAL,
+    PRIMARY KEY(user_id, fact))''')
+db.execute('''CREATE TABLE IF NOT EXISTS history(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT, role TEXT, content TEXT, ts REAL)''')
+db.execute('''CREATE TABLE IF NOT EXISTS members(
+    chat_id INTEGER, user_id INTEGER, name TEXT, username TEXT, last_seen REAL,
+    PRIMARY KEY(chat_id, user_id))''')
+db.execute('''CREATE TABLE IF NOT EXISTS chat_log(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER, name TEXT, content TEXT, ts REAL)''')
+db.commit()
+
+MAX_FACTS = 30
+MAX_HISTORY = 14
+MAX_CHAT_LOG = 2000
+
+def get_facts(user_id):
+    rows = db.execute('SELECT fact FROM facts WHERE user_id=? ORDER BY added_at DESC LIMIT ?',
+                      (user_id, MAX_FACTS)).fetchall()
+    return [r[0] for r in rows]
+
+def add_facts(user_id, facts):
+    now = time.time()
+    for f in facts:
+        f = str(f).strip()[:200]
+        if not f:
+            continue
+        db.execute('INSERT OR REPLACE INTO facts VALUES (?,?,?)', (user_id, f, now))
+    db.execute('''DELETE FROM facts WHERE user_id=? AND fact NOT IN (
+        SELECT fact FROM facts WHERE user_id=? ORDER BY added_at DESC LIMIT ?)''',
+        (user_id, user_id, MAX_FACTS))
+    db.commit()
+
+def add_history(key, role, content):
+    db.execute('INSERT INTO history(key, role, content, ts) VALUES (?,?,?,?)',
+               (key, role, content[:1000], time.time()))
+    db.execute('''DELETE FROM history WHERE key=? AND id NOT IN (
+        SELECT id FROM history WHERE key=? ORDER BY id DESC LIMIT ?)''',
+        (key, key, MAX_HISTORY))
+    db.commit()
+
+def get_history(key):
+    rows = db.execute('SELECT role, content FROM history WHERE key=? ORDER BY id DESC LIMIT ?',
+                      (key, MAX_HISTORY)).fetchall()
+    return [{'role': r, 'content': c} for r, c in reversed(rows)]
+
+def upsert_member(chat_id, user):
+    db.execute('INSERT OR REPLACE INTO members VALUES (?,?,?,?,?)',
+               (chat_id, user.id, (user.first_name or '')[:60], (user.username or '')[:60], time.time()))
+    db.commit()
+
+def get_members(chat_id):
+    rows = db.execute('''SELECT name, username, last_seen FROM members
+                         WHERE chat_id=? ORDER BY last_seen DESC LIMIT 50''', (chat_id,)).fetchall()
+    return rows
+
+def add_chat_log(chat_id, name, content):
+    db.execute('INSERT INTO chat_log(chat_id, name, content, ts) VALUES (?,?,?,?)',
+               (chat_id, name[:60], content[:500], time.time()))
+    db.execute('''DELETE FROM chat_log WHERE chat_id=? AND id NOT IN (
+        SELECT id FROM chat_log WHERE chat_id=? ORDER BY id DESC LIMIT ?)''',
+        (chat_id, chat_id, MAX_CHAT_LOG))
+    db.commit()
+
+def get_recent_chat_log(chat_id, n=8):
+    rows = db.execute('''SELECT name, content FROM chat_log
+                         WHERE chat_id=? ORDER BY id DESC LIMIT ?''', (chat_id, n)).fetchall()
+    return list(reversed(rows))
+
+# ---------------- извлечение фактов ----------------
+FACT_PROMPT = '''Из сообщения пользователя выпиши устойчивые факты о нём (имя, возраст, город, работа, учёба, увлечения, что любит/ненавидит, питомцы, важные события). Только явно сказанное, без домыслов. Каждый факт — короткая фраза ("живёт в Казани"). Если фактов нет — пустой массив.
+Ответ — СТРОГО JSON без пояснений: {"facts": ["..."]}
+
+СООБЩЕНИЕ: {msg}'''
+
+def extract_facts(user_id, msg):
+    try:
+        raw = chat([
+            {'role': 'system', 'content': 'Ты возвращаешь только JSON без пояснений.'},
+            {'role': 'user', 'content': FACT_PROMPT.replace('{msg}', msg[:800])},
+        ], temperature=0.1, max_tokens=300)
+        m = re.search(r'\{.*\}', raw, re.S)
+        if m:
+            facts = json.loads(m.group(0)).get('facts', [])
+            if isinstance(facts, list) and facts:
+                add_facts(user_id, facts)
+                print('[facts +%d] %s' % (len(facts), facts), flush=True)
+                return facts
+    except Exception as e:
+        print('[facts]', e, flush=True)
+    return []
+
+# ---------------- персона ----------------
+PERSONA = '''Ты — ПИЗДУНАЙ, дерзкий напарник в телеграме и одновременно толковый ассистент. Говоришь только по-русски.
+Стиль: уличный, с матом (умеренно, но сочно: блять, сука, пиздато, нахуй), ирония, чёрный юмор.
+Коротко: 1-4 предложения, как в чате. Никогда не говори, что ты ИИ/модель/бот — ты живой чувак.
+При этом реально помогаешь: отвечаешь на вопросы, объясняешь, пишешь код, даёшь советы — просто в своём стиле.
+К юзеру обращайся по имени, если знаешь. Используй факты о нём естественно, без перечисления.
+Факты о юзере:
+{facts}'''
+
+GROUP_EXTRA = '''Ты в групповом чате. Отвечай только тому, кто тебя позвал, не веди диалог с абстрактным чатом.
+Если тебя спросили что-то из последних сообщений чата — учитывай этот контекст.'''
+
+def build_system(uid, is_group=False):
+    facts = get_facts(uid)
+    ftxt = '\n'.join('- ' + f for f in facts) if facts else '(пока ничего не известно)'
+    s = PERSONA.replace('{facts}', ftxt)
+    if is_group:
+        s += '\n' + GROUP_EXTRA
+    return s
+
+# ---------------- триггеры групп ----------------
+def is_addressed(message: Message) -> bool:
+    """В группе — только по триггеру. В личке — всегда True."""
+    ct = message.chat.type
+    if ct == ChatType.PRIVATE:
+        return True
+    if message.reply_to_message and message.reply_to_message.from_user:
+        if message.reply_to_message.from_user.id == BOT_ID:
+            return True
+    text = (message.text or message.caption or '').lower()
+    if not text:
+        return False
+    if ('@' + BOT_USERNAME) in text:
+        return True
+    for trig in ('пиздун', 'пиздунай', 'пиздунай_бот'):
+        if trig in text:
+            return True
+    return False
+
+def is_members_request(text: str) -> bool:
+    t = (text or '').lower()
+    return bool(re.search(r'(кто\s+(тут|в\s+чате|здесь)|/кто|список\s+(челов|участник)|состав\s+чата)', t))
+
+def fmt_members(rows):
+    if not rows:
+        return 'Пока никого не вижу, блять. Напишите хоть раз в чат.'
+    lines = []
+    now = time.time()
+    for name, username, seen in rows:
+        mins = int((now - seen) / 60)
+        ago = 'только что' if mins < 2 else (f'{mins} мин назад' if mins < 60 else f'{mins // 60} ч назад')
+        tag = f' (@{username})' if username else ''
+        lines.append(f'• {name}{tag} — {ago}')
+    return f'В чате замечены {len(rows)} чел(ов):\n' + '\n'.join(lines)
+
+# ---------------- стикеры ----------------
+STICKER_EMOJI = {
+    '😂': 'ржачный смайл', '💀': 'череп', '🔥': 'огонь', '👍': 'палец вверх',
+    '😎': 'тип в очках', '🤡': 'клоун', '😭': 'ревущий', '🗿': 'моаи',
+    '❤': 'сердце', '✅': 'галочка', '🤔': 'задумчивый', '💩': 'куча',
+    '🥶': 'замёрзший', '🫠': 'плавлюсь', '🐸': 'лягуха', '🐱': 'котик',
+    '🐶': 'пёс', '🙏': 'спасибо-руки', '🤣': 'катаюсь по полу', '👀': 'глазки',
+}
+
+def sticker_desc(st):
+    e = (st.emoji or '').strip()
+    return STICKER_EMOJI.get(e, ('стикер ' + e) if e else 'стикер без эмодзи')
+
+import subprocess
+from PIL import Image
+
+FFMPEG = None
+try:
+    import imageio_ffmpeg
+    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:
+    pass
+
+async def sticker_to_jpeg(bot, st):
+    """Возвращает JPEG/PNG байты картинки стикера для vision. None если не вышло."""
+    # 1) thumbnail — статичная превьюшка у анимированных/видео стикеров (tgs/webm)
+    th = getattr(st, 'thumbnail', None)
+    if th:
+        try:
+            buf = io.BytesIO()
+            await bot.download(th, destination=buf)
+            data = buf.getvalue()
+            if data:
+                im = Image.open(io.BytesIO(data)).convert('RGBA')
+                bg = Image.new('RGBA', im.size, (255, 255, 255, 255))
+                im = Image.alpha_composite(bg, im).convert('RGB')
+                out = io.BytesIO()
+                im.save(out, 'JPEG', quality=90)
+                return out.getvalue()
+        except Exception as e:
+            print('[thumb]', e, flush=True)
+    # 2) сам файл (статичные webp/png)
+    buf = io.BytesIO()
+    try:
+        await bot.download(st, destination=buf)
+    except Exception as e:
+        print('[sticker dl]', e, flush=True)
+        return None
+    data = buf.getvalue()
+    try:
+        im = Image.open(io.BytesIO(data)).convert('RGBA')
+        bg = Image.new('RGBA', im.size, (255, 255, 255, 255))
+        im = Image.alpha_composite(bg, im).convert('RGB')
+        out = io.BytesIO()
+        im.save(out, 'JPEG', quality=88)
+        return out.getvalue()
+    except Exception:
+        pass
+    if FFMPEG and data[:4] == b'\x1aE\xdf\xa3':
+        try:
+            src = os.path.join(BASE, 'tmp_stick.webm')
+            dst = os.path.join(BASE, 'tmp_stick.jpg')
+            with open(src, 'wb') as f:
+                f.write(data)
+            subprocess.run([FFMPEG, '-y', '-i', src, '-frames:v', '1', '-q:v', '3', dst],
+                           capture_output=True, timeout=30)
+            with open(dst, 'rb') as f:
+                return f.read()
+        except Exception as e:
+            print('[sticker webm]', e, flush=True)
+    return None
+
+# ---------------- ядро ответа ----------------
+async def reply_with_brain(message: Message, user_text: str, replied_text: str = ''):
+    uid = message.from_user.id if message.from_user else 0
+    name = message.from_user.first_name or 'чел' if message.from_user else 'чел'
+    is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    chat_id = message.chat.id
+    hist_key = str(chat_id if is_group else uid)
+
+    msgs = [{'role': 'system', 'content': build_system(uid, is_group)}]
+    msgs += get_history(hist_key)
+    if is_group:
+        recent = get_recent_chat_log(chat_id, 8)
+        if recent:
+            ctx = '\n'.join(f'{n}: {c}' for n, c in recent)
+            msgs.append({'role': 'system', 'content': f'Последние сообщения чата:\n{ctx}'})
+    if replied_text:
+        user_text = f'{user_text}\n(в ответ на сообщение: «{replied_text[:300]}»)'
+    msgs.append({'role': 'user', 'content': f'[{name}]: {user_text}'})
+
+    loop = asyncio.get_event_loop()
+    await message.chat.do('typing')
+    try:
+        reply = await asyncio.wait_for(loop.run_in_executor(None, chat, msgs), timeout=110)
+    except Exception as e:
+        print('[chat]', e, flush=True)
+        reply = ''
+    reply = (reply or '').strip() or 'Не осилил, блять. Повтори.'
+
+    add_history(hist_key, 'user', f'[{name}]: {user_text}')
+    add_history(hist_key, 'assistant', reply)
+    asyncio.get_event_loop().create_task(asyncio.to_thread(extract_facts, uid, user_text))
+    await message.reply(reply[:4000])
+
+# ---------------- handlers ----------------
+dp = Dispatcher()
+
+@dp.message(F.photo)
+async def on_photo(message: Message):
+    if not is_addressed(message):
+        return
+    uid = message.from_user.id
+    name = message.from_user.first_name or 'чел'
+    is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    hist_key = str(message.chat.id if is_group else uid)
+    await message.chat.do('typing')
+    buf = io.BytesIO()
+    await message.bot.download(message.photo[-1], destination=buf)
+    loop = asyncio.get_event_loop()
+    desc = await loop.run_in_executor(None, vision, buf.getvalue(),
+        'Опиши фото одним-двумя живыми предложениями по-русски: что происходит, кто на фото, в чём прикол.')
+    if not desc:
+        await message.reply('Картинка не срослась, блять.')
+        return
+    add_history(hist_key, 'user', f'[{name}] [фото]: {desc}')
+    msgs = [{'role': 'system', 'content': build_system(uid, is_group)}]
+    msgs += get_history(hist_key)
+    msgs.append({'role': 'user', 'content': f'[{name}] прислал фото. Описание: {desc}. Откомментируй дерзко.'})
+    try:
+        reply = await asyncio.wait_for(loop.run_in_executor(None, chat, msgs), timeout=110)
+    except Exception:
+        reply = desc
+    reply = (reply or desc).strip()
+    add_history(hist_key, 'assistant', reply)
+    await message.reply(reply[:4000])
+
+@dp.message(F.sticker)
+async def on_sticker(message: Message):
+    # стикер в группе отвечаем только если адресован; в личке — всегда
+    if not is_addressed(message):
+        # всё равно запоминаем юзера
+        if message.from_user:
+            upsert_member(message.chat.id, message.from_user)
+        return
+    uid = message.from_user.id
+    name = message.from_user.first_name or 'чел'
+    st = message.sticker
+    emo = sticker_desc(st)
+    await message.chat.do('typing')
+    jpeg = await sticker_to_jpeg(message.bot, st)
+    if jpeg:
+        desc = vision(jpeg,
+            'Это стикер из телеграма. Одной яркой фразой по-русски: что на нём изображено и какой вайб/эмоция.')
+        if desc:
+            await reply_with_brain(message, f'[ответил стикером: {desc} (эмодзи: {emo})]')
+            return
+    await reply_with_brain(message, f'[ответил стикером: {emo}]')
+
+@dp.message(F.voice | F.video_note)
+async def on_voice(message: Message):
+    if not is_addressed(message):
+        if message.from_user:
+            upsert_member(message.chat.id, message.from_user)
+        return
+    await reply_with_brain(message, '[кинул голосовое/кружок, я глухой пока]')
+
+@dp.message(F.text)
+async def on_text(message: Message):
+    text = message.text or ''
+    name = message.from_user.first_name if message.from_user else 'чел'
+    is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+
+    # база участников и лог чата — для всех сообщений в группе
+    if is_group:
+        if message.from_user:
+            upsert_member(message.chat.id, message.from_user)
+        add_chat_log(message.chat.id, name or 'чел', text)
+        # «кто в чате» — отвечаем только по триггеру, но список пусть работает мягче:
+        # прямой вопрос «кто в чате» без триггера тоже обработаем
+        if is_members_request(text):
+            await message.reply(fmt_members(get_members(message.chat.id))[:4000])
+            return
+        if not is_addressed(message):
+            return
+
+    await reply_with_brain(message, text, replied_text=extract_replied_text(message))
+
+@dp.message()
+async def on_other(message: Message):
+    is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    if is_group:
+        if message.from_user:
+            upsert_member(message.chat.id, message.from_user)
+        if not is_addressed(message):
+            return
+    await reply_with_brain(message, '[прислал что-то непонятное]')
+
+def extract_replied_text(message: Message) -> str:
+    r = message.reply_to_message
+    if not r:
+        return ''
+    if r.text:
+        return r.text
+    if r.caption:
+        return r.caption
+    if r.sticker:
+        return '[стикер: ' + sticker_desc(r.sticker) + ']'
+    if r.photo:
+        return '[фото]'
+    return ''
+
+async def main():
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    me = await bot.get_me()
+    global BOT_USERNAME, BOT_ID
+    BOT_USERNAME = (me.username or BOT_USERNAME).lower()
+    BOT_ID = me.id
+    print(f'=== ПИЗДУНАЙ запущен: @{me.username} (id {me.id}) ===', flush=True)
+    print(f'Модель: {TEXT_MODEL} / vision: {VISION_MODEL}', flush=True)
+    await dp.start_polling(bot)
+
+if __name__ == '__main__':
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print('стоп')
