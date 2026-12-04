@@ -14,7 +14,7 @@ import urllib.request
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode, ChatType
-from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, InputFile
 from PIL import Image
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -669,7 +669,7 @@ async def do_img_gen(message: Message, prompt: str):
         return
     photo = io.BytesIO(data)
     photo.name = 'gen.jpg'
-    await message.reply_photo(photo, caption=f'🎨 «{prompt[:150]}»')
+    await message.reply_photo(InputFile(photo, filename='gen.jpg'), caption=f'🎨 «{prompt[:150]}»')
 
 # ---------------- поиск музыки (iTunes API, фри) ----------------
 def is_music_request(text: str):
@@ -763,14 +763,16 @@ async def on_music_pick(cb):
                 None, lambda: urllib.request.urlopen(t['preview'], timeout=60).read())
             af = io.BytesIO(audio_data)
             af.name = (t['artist'][:20] + ' - ' + t['track'][:30] + '.mp3').replace(' ', '_')
-            await cb.message.reply_audio(af, title=t['track'][:60], performer=t['artist'][:60],
+            await cb.message.reply_audio(InputFile(af, filename=af.name), title=t['track'][:60],
+                performer=t['artist'][:60],
                 caption=f'🎵 {t["artist"]} — {t["track"]}' + (f' ({t["year"]})' if t.get("year") else ''))
         elif t.get('art'):
             art = await loop.run_in_executor(
                 None, lambda: urllib.request.urlopen(t['art'], timeout=30).read())
             pf = io.BytesIO(art)
             pf.name = 'cover.jpg'
-            await cb.message.reply_photo(pf, caption=f'🎵 {t["artist"]} — {t["track"]}')
+            await cb.message.reply_photo(InputFile(pf, filename='cover.jpg'),
+                caption=f'🎵 {t["artist"]} — {t["track"]}')
         else:
             await cb.message.reply(f'🎵 {t["artist"]} — {t["track"]} (превью нет)')
     except Exception as e:
