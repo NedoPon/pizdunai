@@ -760,6 +760,36 @@ def generate_image(prompt: str, seed=None):
             print('[imggen]', repr(e)[:100], flush=True)
             time.sleep(5)
     return None
+async def do_img_gen(message: Message, prompt: str):
+    if is_nsfw_prompt(prompt) or await asyncio.to_thread(nsfw_llm_check, prompt):
+        m = await message.reply('Не буду такое рисовать. Давай нормальный запрос.')
+        remember_bot_message(message.chat.id, m.message_id)
+        return
+    m = await message.reply('Рисую, секундам 40-90... 🎨')
+    remember_bot_message(message.chat.id, m.message_id)
+    await message.chat.do('upload_photo')
+    loop = asyncio.get_event_loop()
+
+    data = None
+    for gen_try in range(4):
+        seed = random.randint(1, 999999)
+        data = await loop.run_in_executor(None, generate_image, prompt, seed)
+        if not data:
+            continue
+        # пост-фильтр: смотрим что нарисовали
+        if await loop.run_in_executor(None, image_nsfw_check, data):
+            print('[imggen] NSFW detected, regen', gen_try + 1, 'seed', seed, flush=True)
+            data = None
+            continue
+        break
+
+    if not data:
+        m = await message.reply('Картинка не родилась — сервис генерации зажат лимитами. Кинь запрос через минуту-две.')
+        remember_bot_message(message.chat.id, m.message_id)
+        return
+    m = await message.reply_photo(BufferedInputFile(data, filename='gen.jpg'), caption=f'🎨 «{prompt[:150]}»')
+    remember_bot_message(message.chat.id, m.message_id)
+
 def is_music_request(text: str):
     """'найди музыку X' / 'найди X песню' / 'найди песни автора' / 'скинь трек X' → запрос или None."""
     t = strip_trigger(text)
