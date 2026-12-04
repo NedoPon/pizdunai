@@ -361,19 +361,20 @@ def sender_tag(message: Message) -> str:
     return name
 
 def is_vip(message: Message) -> bool:
-    """Только овнер — бот откликается без триггера."""
+    """Только Алмата — бот откликается на него без триггера."""
     u = message.from_user
     if not u:
         return False
-    return (u.username or '').lower() == OWNER_USERNAME
+    return (u.username or '').lower() == ALMATA_USERNAME
 
 def is_addressed(message: Message) -> bool:
     ct = message.chat.type
     if ct == ChatType.PRIVATE:
         return True
-    # овнер — всегда «адресован»
+    # Алмата — всегда «адресован» (оскал-режим без триггера)
     if is_vip(message):
         return True
+    # сообщения от других БОТОВ (Феликс и пр.) не триггерят — ТГ их и не доставляет в privacy-off без allow
     if message.reply_to_message and message.reply_to_message.from_user:
         if message.reply_to_message.from_user.id == BOT_ID:
             return True
