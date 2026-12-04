@@ -607,6 +607,7 @@ async def do_img_gen(message: Message, prompt: str):
     await message.reply_photo(photo, caption=f'🎨 «{prompt[:150]}»')
 
 def extract_replied_text(message: Message) -> str:
+    r = message.reply_to_message
     if not r:
         return ''
     if r.text:
