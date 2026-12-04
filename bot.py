@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-ПИЗДУНАЙ v5 — ТГ-бот: пиздабол + ИИ-ассистент с памятью.
+ПИЗДУНАЙ v7 — ТГ-бот: пиздабол + ИИ-ассистент с памятью.
 Мозг: niceai.rest glm-5.4 (текст + vision, ретраи).
 Слух: faster-whisper tiny (голосовые, кружки, музыка).
-Зрение: фото + кружки (кадр) + стикеры (thumbnail).
-В группах: триггеры 'пиздун'/'@pizdunai_bot'/реплай; «кто в чате» без триггера.
-Persistence: база памяти сбрасывается при пересоздании runner'а (эфемерная),
-  поэтому каждые N сообщений бот дампит память в artifact-каталог (если задан PERSIST_DIR).
+Зрение: фото + кружки (кадр) + стикеры (thumbnail, детальные промпты).
+Персона: ироничная, мат редко. Овнер @nezadanoxz.
+Persistence: SQLite-база дампится в GitHub Gist (PERSIST_GIST_ID) при изменениях
+  и восстанавливается при старте — выживает рестарты runner'а каждые 6ч.
 """
 import asyncio, base64, io, json, os, re, sqlite3, subprocess, sys, time
 import urllib.request
@@ -20,7 +20,6 @@ from PIL import Image
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE, 'memory.db')
 CFG_PATH = os.path.join(BASE, 'config.json')
-PERSIST_DIR = os.environ.get('PERSIST_DIR', '')  # опц. каталог для дампа памяти
 
 CFG = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
 BOT_TOKEN = os.environ.get('BOT_TOKEN') or CFG.get('bot_token') or ''
@@ -28,6 +27,7 @@ API_BASE = os.environ.get('API_BASE') or CFG.get('api_base', 'https://api.niceai
 API_KEY = os.environ.get('API_KEY') or CFG.get('api_key') or ''
 TEXT_MODEL = os.environ.get('TEXT_MODEL') or CFG.get('text_model', 'glm-5.4')
 VISION_MODEL = os.environ.get('VISION_MODEL') or CFG.get('vision_model', 'glm-5.4')
+GITHUB_TOKEN = os.environ.get('GITHUB_TOKEN') or CFG.get('github_token') or ''
 BOT_USERNAME = (CFG.get('bot_username') or 'pizdunai_bot').lower()
 BOT_ID = CFG.get('bot_id') or 9125591967
 
@@ -42,6 +42,99 @@ try:
 except Exception:
     pass
 
+# ---------------- persistence: GitHub Release asset ----------------
+GH_API = 'https://api.github.com/repos/NedoPon/pizdunai'
+MEM_TAG = 'memory'
+MEM_FILE = 'memory.db'
+
+def gh_req(method, path, body=None, ctype='application/json'):
+    data = json.dumps(body).encode() if isinstance(body, dict) else (body if body else None)
+    r = urllib.request.Request(path if path.startswith('http') else GH_API + path,
+                               data=data, method=method,
+                               headers={'Authorization': 'token ' + GITHUB_TOKEN,
+                                        'User-Agent': 'nedano',
+                                        'Accept': 'application/vnd.github+json',
+                                        'Content-Type': ctype})
+    try:
+        resp = urllib.request.urlopen(r, timeout=60)
+        raw = resp.read()
+        try:
+            return resp.status, json.loads(raw.decode() or '{}')
+        except Exception:
+            return resp.status, raw
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode() or '{}')
+        except Exception:
+            return e.code, {}
+
+def get_memory_release():
+    st, d = gh_req('GET', f'/releases/tags/{MEM_TAG}')
+    return d if st == 200 else None
+
+def save_memory():
+    """Заливаем memory.db в релиз asset (перезаписываем)."""
+    if not GITHUB_TOKEN:
+        return
+    try:
+        rel = get_memory_release()
+        if not rel:
+            return
+        asset_id = None
+        for a in rel.get('assets', []):
+            if a['name'] == MEM_FILE:
+                asset_id = a['id']
+        with open(DB_PATH, 'rb') as f:
+            data = f.read()
+        if asset_id:
+            gh_req('DELETE', f'/releases/assets/{asset_id}')
+        # ВАЖНО: GitHub сохраняет ТЕЛО запроса как есть (без multipart-парсинга) —
+        # шлём чистые байты базы, тогда скачается ровно sqlite-файл
+        url = (f'https://uploads.github.com/repos/NedoPon/pizdunai/releases/'
+               f"{rel['id']}/assets?name={MEM_FILE}")
+        st, d = gh_req('POST', url, body=data, ctype='application/octet-stream')
+        if st == 201:
+            print('[persist] saved', len(data), 'bytes', flush=True)
+        else:
+            print('[persist] save err', st, str(d)[:150], flush=True)
+    except Exception as e:
+        print('[persist] save exc', e, flush=True)
+
+def load_memory():
+    """Скачиваем memory.db из релиза при старте."""
+    if not GITHUB_TOKEN:
+        print('[persist] OFF (no GITHUB_TOKEN)', flush=True)
+        return
+    try:
+        rel = get_memory_release()
+        if not rel:
+            print('[persist] release not found — чистый старт', flush=True)
+            return
+        url = None
+        for a in rel.get('assets', []):
+            if a['name'] == MEM_FILE:
+                url = a['url']  # api.github.com/.../assets/ID — нужен octet-stream Accept
+        if not url:
+            print('[persist] нет asset — чистый старт', flush=True)
+            return
+        r = urllib.request.Request(url, headers={
+            'Authorization': 'token ' + GITHUB_TOKEN,
+            'User-Agent': 'nedano',
+            'Accept': 'application/octet-stream'})
+        resp = urllib.request.urlopen(r, timeout=120)
+        raw = resp.read()
+        if raw:
+            if os.path.exists(DB_PATH) and os.path.getsize(DB_PATH) >= len(raw):
+                print('[persist] локальная база не меньше облачной — оставляем', flush=True)
+                return
+            with open(DB_PATH, 'wb') as out:
+                out.write(raw)
+            print('[persist] loaded', len(raw), 'bytes', flush=True)
+        else:
+            print('[persist] пустой ответ', flush=True)
+    except Exception as e:
+        print('[persist] load exc', e, flush=True)
+
 # ---------------- whisper (ленивая загрузка) ----------------
 _whisper_model = None
 
@@ -55,12 +148,10 @@ def get_whisper():
     return _whisper_model
 
 def transcribe(audio_bytes, src_ext='.ogg'):
-    """ogg/wav/mp3 байты → текст. Пусто при ошибке."""
     try:
         src = os.path.join(BASE, 'tmp_audio' + src_ext)
         with open(src, 'wb') as f:
             f.write(audio_bytes)
-        # faster-whisper требует wav PCM — конвертим через ffmpeg
         wav = os.path.join(BASE, 'tmp_audio16.wav')
         if FFMPEG:
             subprocess.run([FFMPEG, '-y', '-i', src, '-ar', '16000', '-ac', '1', wav],
@@ -144,6 +235,7 @@ def add_facts(user_id, facts):
         SELECT fact FROM facts WHERE user_id=? ORDER BY added_at DESC LIMIT ?)''',
         (user_id, user_id, MAX_FACTS))
     db.commit()
+    save_memory()
 
 def add_history(key, role, content):
     db.execute('INSERT INTO history(key, role, content, ts) VALUES (?,?,?,?)',
@@ -279,7 +371,6 @@ def image_bytes_to_jpeg(data):
     return out.getvalue()
 
 def webm_first_frame(data):
-    """webm/видео байты → первый кадр JPEG."""
     if not FFMPEG:
         return None
     try:
@@ -347,7 +438,6 @@ async def video_note_to_media(bot, vn):
 OWNER_USERNAME = 'nezadanoxz'  # овнер бота
 
 def sender_tag(message: Message) -> str:
-    """Имя отправителя с пометкой овнера."""
     u = message.from_user
     if not u:
         return 'кто-то'
@@ -382,7 +472,7 @@ async def reply_with_brain(message: Message, user_text: str, replied_text: str =
     except Exception as e:
         print('[chat]', e, flush=True)
         reply = ''
-    reply = (reply or '').strip() or 'Не осилил, блять. Повтори.'
+    reply = (reply or '').strip() or 'Не осилил. Повтори.'
 
     add_history(hist_key, 'user', f'[{name}]: {user_text}')
     add_history(hist_key, 'assistant', reply)
@@ -409,13 +499,6 @@ def extract_replied_text(message: Message) -> str:
         return '[аудио]'
     return ''
 
-async def media_describe_vision(message: Message, jpeg: bytes, kind: str, prompt: str) -> str:
-    desc = vision(jpeg, prompt)
-    if not desc:
-        await message.reply(f'{kind} не срослась, блять.')
-        return ''
-    return desc
-
 # ---------------- handlers ----------------
 dp = Dispatcher()
 
@@ -440,7 +523,7 @@ async def on_photo(message: Message):
         'Внимательно рассмотри фото. Опиши ПО-РУССКИ: кто/что на фото (узнай известных людей/персонажей/мемы если есть, '
         'опиши внешность, одежду, обстановку), что происходит, в чём прикол или что примечательно. 2-3 предложения.')
     if not desc:
-        await message.reply('Картинка не срослась, блять.')
+        await message.reply('Картинка не срослась.')
         return
     add_history(hist_key, 'user', f'[{name}] [фото]: {desc}')
     msgs = [{'role': 'system', 'content': build_system(uid, is_group)}]
@@ -583,14 +666,22 @@ async def on_other(message: Message):
             return
     await reply_with_brain(message, '[прислал что-то непонятное]')
 
+async def periodic_save():
+    """Периодический дамп памяти (страховка между фактами)."""
+    while True:
+        await asyncio.sleep(600)
+        await asyncio.to_thread(save_memory)
+
 async def main():
+    load_memory()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     me = await bot.get_me()
     global BOT_USERNAME, BOT_ID
     BOT_USERNAME = (me.username or BOT_USERNAME).lower()
     BOT_ID = me.id
-    print(f'=== ПИЗДУНАЙ v5 запущен: @{me.username} (id {me.id}) ===', flush=True)
-    print(f'Модель: {TEXT_MODEL} / vision: {VISION_MODEL} / whisper: tiny', flush=True)
+    print(f'=== ПИЗДУНАЙ v7 запущен: @{me.username} (id {me.id}) ===', flush=True)
+    print(f'Модель: {TEXT_MODEL} / vision: {VISION_MODEL} / whisper: tiny / persist: {"release" if GITHUB_TOKEN else "OFF"}', flush=True)
+    asyncio.get_event_loop().create_task(periodic_save())
     await dp.start_polling(bot)
 
 if __name__ == '__main__':
