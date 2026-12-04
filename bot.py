@@ -755,7 +755,7 @@ def generate_image_pollinations(prompt: str, seed=None):
         safe = en + ', safe for work, family friendly, fully clothed, no nudity, sfw'
         seed_part = f'&seed={seed}' if seed is not None else ''
         url = (POLLI_BASE + urllib.request.quote(safe)
-               + '?width=768&height=768&nologo=true&safe=true&model=sana' + seed_part)
+               + '?width=768&height=768&nologo=true&safe=true&model=turbo' + seed_part)
         for attempt in range(2):
             try:
                 r = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
