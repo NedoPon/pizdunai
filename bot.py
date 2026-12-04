@@ -684,46 +684,72 @@ def is_music_request(text: str):
         return m.group(1).strip()
     return None
 
+def search_music_once(api, q):
+    """Один запрос к одному API. api: 'itunes' | 'deezer'."""
+    out = []
+    try:
+        if api == 'itunes':
+            url = ('https://itunes.apple.com/search?term='
+                   + urllib.request.quote(q) + '&media=music&limit=5&country=us')
+        else:
+            url = 'https://api.deezer.com/search?q=' + urllib.request.quote(q) + '&limit=5'
+        r = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        d = json.loads(urllib.request.urlopen(r, timeout=30).read().decode())
+        items = d.get('results', []) if api == 'itunes' else d.get('data', [])
+        for it in items:
+            if api == 'itunes':
+                out.append({
+                    'track': it.get('trackName', '?'),
+                    'artist': it.get('artistName', '?'),
+                    'album': it.get('collectionName', ''),
+                    'preview': it.get('previewUrl', ''),
+                    'art': it.get('artworkUrl100', '').replace('100x100', '300x300'),
+                    'year': (it.get('releaseDate', '') or '')[:4],
+                    'genre': it.get('primaryGenreName', ''),
+                })
+            else:
+                out.append({
+                    'track': it.get('title', '?'),
+                    'artist': it.get('artist', {}).get('name', '?'),
+                    'album': it.get('album', {}).get('title', ''),
+                    'preview': it.get('preview', ''),
+                    'art': (it.get('album', {}).get('cover_medium') or ''),
+                    'year': '',
+                    'genre': '',
+                })
+    except Exception as e:
+        print('[music %s]' % api, repr(e)[:100], flush=True)
+    return out
+
 def search_music(query: str):
-    """iTunes (country=us) + Deezer fallback → треки (название, артист, превью, обложка)."""
+    """Мульти-запрос: полная фраза → слова по одному. iTunes + Deezer."""
+    seen = set()
     results = []
-    try:
-        url = ('https://itunes.apple.com/search?term='
-               + urllib.request.quote(query) + '&media=music&limit=5&country=us')
-        r = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        d = json.loads(urllib.request.urlopen(r, timeout=30).read().decode())
-        for it in d.get('results', []):
-            results.append({
-                'track': it.get('trackName', '?'),
-                'artist': it.get('artistName', '?'),
-                'album': it.get('collectionName', ''),
-                'preview': it.get('previewUrl', ''),
-                'art': it.get('artworkUrl100', '').replace('100x100', '300x300'),
-                'year': (it.get('releaseDate', '') or '')[:4],
-                'genre': it.get('primaryGenreName', ''),
-            })
-    except Exception as e:
-        print('[music itunes]', e, flush=True)
+    def add(items):
+        for t in items:
+            key = (t['artist'].lower(), t['track'].lower())
+            if key not in seen:
+                seen.add(key)
+                results.append(t)
+    words = [w.strip() for w in re.split(r'\s+', query.strip()) if len(w.strip()) > 2]
+    # 1) полная фраза (оба API)
+    add(search_music_once('itunes', query))
+    add(search_music_once('deezer', query))
     if results:
-        return results
-    # fallback Deezer
-    try:
-        url = 'https://api.deezer.com/search?q=' + urllib.request.quote(query) + '&limit=5'
-        r = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        d = json.loads(urllib.request.urlopen(r, timeout=30).read().decode())
-        for it in d.get('data', []):
-            results.append({
-                'track': it.get('title', '?'),
-                'artist': it.get('artist', {}).get('name', '?'),
-                'album': it.get('album', {}).get('title', ''),
-                'preview': it.get('preview', ''),
-                'art': (it.get('album', {}).get('cover_medium') or ''),
-                'year': '',
-                'genre': '',
-            })
-    except Exception as e:
-        print('[music deezer]', e, flush=True)
-    return results
+        return results[:8]
+    # 2) комбинации: слово+слово, потом по одному
+    for i in range(len(words)):
+        for j in range(len(words)):
+            if i != j and (words[i] + ' ' + words[j]) not in seen:
+                add(search_music_once('deezer', words[i] + ' ' + words[j]))
+                if results:
+                    return results[:8]
+    for w in words:
+        add(search_music_once('deezer', w))
+        add(search_music_once('itunes', w))
+        if results:
+            return results[:8]
+    return results[:8]
 
 async def do_music_search(message: Message, query: str):
     """Поиск: показывает inline-кнопки с треками; выбор → кидаем превью."""
