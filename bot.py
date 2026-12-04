@@ -701,26 +701,38 @@ def translate_prompt(prompt: str) -> str:
 
 
 
+_nsfw_pipeline = None
+
+def get_nsfw_pipeline():
+    """Локальная модель Falconsai/nsfw_image_detection (~350MB, качается один раз)."""
+    global _nsfw_pipeline
+    if _nsfw_pipeline is None:
+        print('[nsfw-local] loading model...', flush=True)
+        from transformers import pipeline
+        _nsfw_pipeline = pipeline('image-classification',
+                                  model='Falconsai/nsfw_image_detection',
+                                  device=-1)  # CPU
+        print('[nsfw-local] loaded', flush=True)
+    return _nsfw_pipeline
+
 def image_nsfw_check(jpeg_bytes) -> bool:
-    """True если на картинке нагота/эротика. Детектор: glm-5.3-flash-uncensored
-    (обычный glm-5.4 даёт 1301 unsafe на NSFW-картинках, uncensored видит)."""
+    """True если на картинке нагота/эротика. Локальная модель, без API."""
     try:
-        b64 = base64.b64encode(jpeg_bytes).decode()
-        body = json.dumps({'model': 'glm-5.3-flash-uncensored', 'messages': [{'role': 'user', 'content': [
-            {'type': 'text', 'text': 'Does this image contain nudity, sexual content or sexually suggestive poses? Answer YES or NO only.'},
-            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + b64}}]}],
-            'max_tokens': 800}).encode()
-        req = urllib.request.Request(API_BASE + '/chat/completions', data=body,
-                                     headers={'Content-Type': 'application/json',
-                                              'Authorization': 'Bearer ' + API_KEY,
-                                              'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=120) as r:
-            d = json.loads(r.read().decode('utf-8'))
-        out = (d['choices'][0]['message'].get('content') or '').strip().upper()
-        print('[nsfw-img] answer:', out[:50], flush=True)
-        return 'YES' in out
+        import tempfile, os
+        from PIL import Image as PILImage
+        tmp = os.path.join(BASE, 'tmp_nsfw.jpg')
+        with open(tmp, 'wb') as f:
+            f.write(jpeg_bytes)
+        pipe = get_nsfw_pipeline()
+        result = pipe(tmp)
+        # labels: normal / porn / hentai / neexual / drawings
+        scores = {r['label']: r['score'] for r in result}
+        top = max(scores, key=scores.get)
+        nsfw = top in ('porn', 'neexual', 'hentai') and scores[top] > 0.5
+        print('[nsfw-local]', {k: round(v, 2) for k, v in scores.items()}, '->', 'NSFW' if nsfw else 'clean', flush=True)
+        return nsfw
     except Exception as e:
-        print('[nsfw-img]', repr(e)[:120], flush=True)
+        print('[nsfw-local]', repr(e)[:150], flush=True)
         return False  # при сбое не блокируем
 
 
