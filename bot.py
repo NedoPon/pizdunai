@@ -737,6 +737,14 @@ def image_nsfw_check(jpeg_bytes) -> bool:
 
 
 FLUX_SPACE = 'https://black-forest-labs-flux-1-schnell.hf.space/'
+HF_TOKEN = os.environ.get('HF_TOKEN') or ''
+
+
+def _hf_headers():
+    h = {'User-Agent': 'Mozilla/5.0'}
+    if HF_TOKEN:
+        h['Authorization'] = 'Bearer ' + HF_TOKEN
+    return h
 
 def generate_image(prompt: str, seed=None):
     """FLUX.1-schnell через официальный HF Space (Gradio API, бесплатно).
@@ -748,8 +756,7 @@ def generate_image(prompt: str, seed=None):
                             True, 768, 768, 4]}
         r = urllib.request.Request(FLUX_SPACE + 'gradio_api/call/infer',
                                    data=json.dumps(payload).encode(), method='POST',
-                                   headers={'Content-Type': 'application/json',
-                                            'User-Agent': 'Mozilla/5.0'})
+                                   headers={**_hf_headers(), 'Content-Type': 'application/json'})
         d = json.loads(urllib.request.urlopen(r, timeout=90).read().decode())
         event_id = d.get('event_id')
         if not event_id:
@@ -757,7 +764,7 @@ def generate_image(prompt: str, seed=None):
             return None
         # ждём результат через SSE
         r2 = urllib.request.Request(FLUX_SPACE + f'gradio_api/call/infer/{event_id}',
-                                    headers={'User-Agent': 'Mozilla/5.0'})
+                                    headers=_hf_headers())
         raw = None
         for _ in range(30):
             try:
@@ -775,7 +782,7 @@ def generate_image(prompt: str, seed=None):
             print('[flux] no url in sse', flush=True)
             return None
         img_raw = urllib.request.urlopen(
-            urllib.request.Request(m.group(1), headers={'User-Agent': 'Mozilla/5.0'}),
+            urllib.request.Request(m.group(1), headers=_hf_headers()),
             timeout=90).read()
         if len(img_raw) < 1000:
             print('[flux] too small', len(img_raw), flush=True)
