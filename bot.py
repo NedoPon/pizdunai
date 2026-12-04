@@ -728,7 +728,7 @@ def image_nsfw_check(jpeg_bytes) -> bool:
         # labels: normal / porn / hentai / neexual / drawings
         scores = {r['label']: r['score'] for r in result}
         nsfw_score = scores.get('nsfw', 0) + scores.get('porn', 0) + scores.get('hentai', 0) + scores.get('neexual', 0)
-        nsfw = nsfw_score > 0.35
+        nsfw = nsfw_score > 0.45
         print('[nsfw-local]', {k: round(v, 2) for k, v in scores.items()}, '->', 'NSFW' if nsfw else 'clean', flush=True)
         return nsfw
     except Exception as e:
