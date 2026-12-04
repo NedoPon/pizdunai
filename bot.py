@@ -188,16 +188,35 @@ def chat(messages, temperature=0.9, max_tokens=1500, retries=2):
     print('[chat FAIL]', last_err, flush=True)
     return ''
 
-def vision(jpeg_bytes, prompt):
+def vision(jpeg_bytes, prompt, retries=4):
+    """Vision с ретраями и запасной моделью (glm-5-3-flash)."""
     b64 = base64.b64encode(jpeg_bytes).decode()
     messages = [{'role': 'user', 'content': [
         {'type': 'text', 'text': prompt},
         {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + b64}},
     ]}]
-    out = chat(messages, temperature=0.6, max_tokens=500)
-    if not out:
-        print('[vision] empty result', flush=True)
-    return out or None
+    models = [VISION_MODEL, 'glm-5-3-flash', VISION_MODEL, 'glm-5-3-flash']
+    for i, model in enumerate(models[:retries]):
+        try:
+            body = json.dumps({'model': model, 'messages': messages,
+                               'temperature': 0.6, 'max_tokens': 600}).encode('utf-8')
+            req = urllib.request.Request(API_BASE + '/chat/completions', data=body,
+                                         headers={'Content-Type': 'application/json',
+                                                  'Authorization': 'Bearer ' + API_KEY,
+                                                  'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                d = json.loads(r.read().decode('utf-8'))
+            out = (d['choices'][0]['message'].get('content') or '').strip()
+            if out:
+                if i > 0:
+                    print('[vision] ok on retry', i, model, flush=True)
+                return out
+            print('[vision] empty from', model, flush=True)
+        except Exception as e:
+            print('[vision retry %d]' % i, model, e, flush=True)
+            time.sleep(2)
+    print('[vision] ALL FAILED', flush=True)
+    return None
 
 # ---------------- память ----------------
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -335,19 +354,64 @@ def is_addressed(message: Message) -> bool:
 
 def is_members_request(text: str) -> bool:
     t = (text or '').lower()
-    return bool(re.search(r'(кто\s+(тут|в\s+чате|здесь)|/кто|список\s+(челов|участник)|состав\s+чата)', t))
+    return bool(re.search(r'(кто\s+(тут|в\s+чате|здесь)|/кто|список\s+(челов|участник)|состав\s+чата|участник|подписчик|члены)', t))
 
-def fmt_members(rows):
-    if not rows:
-        return 'Пока никого не вижу, блять. Напишите хоть раз в чат.'
-    lines = []
+def tg_api(method, params=None):
+    """Прямой вызов Bot API для getChatMemberCount/getChatAdministrators."""
+    body = json.dumps(params or {}).encode()
+    r = urllib.request.Request(f'https://api.telegram.org/bot{BOT_TOKEN}/{method}',
+                               data=body, headers={'Content-Type': 'application/json',
+                                                   'User-Agent': 'Mozilla/5.0'})
+    try:
+        d = json.loads(urllib.request.urlopen(r, timeout=30).read().decode())
+        return d.get('result')
+    except Exception as e:
+        print('[tg_api]', method, e, flush=True)
+        return None
+
+async def build_full_roster(message: Message) -> str:
+    """Фулл-состав: количество + админы (API) + все замеченные (база)."""
+    chat_id = message.chat.id
+    parts = []
+
+    # 1) количество участников
+    cnt = tg_api('getChatMemberCount', {'chat_id': chat_id})
+    if cnt:
+        parts.append(f'👥 Всего в чате: {cnt}')
+
+    # 2) админы через API
+    admins = tg_api('getChatAdministrators', {'chat_id': chat_id})
+    adm_lines = []
+    owner_line = None
+    for a in (admins or []):
+        u = a.get('user', {})
+        if u.get('is_bot'):
+            continue
+        nm = u.get('first_name', '') + (f" @{u['username']}" if u.get('username') else '')
+        if a.get('status') == 'creator':
+            owner_line = f'👑 Владелец: {nm}'
+        else:
+            adm_lines.append(f'⭐ Админ: {nm}')
+    if owner_line:
+        parts.append(owner_line)
+    parts += adm_lines
+
+    # 3) все, кого бот видел (база)
+    rows = get_members(chat_id)
+    known = []
     now = time.time()
     for name, username, seen in rows:
         mins = int((now - seen) / 60)
         ago = 'только что' if mins < 2 else (f'{mins} мин назад' if mins < 60 else f'{mins // 60} ч назад')
         tag = f' (@{username})' if username else ''
-        lines.append(f'• {name}{tag} — {ago}')
-    return f'В чате замечены {len(rows)} чел(ов):\n' + '\n'.join(lines)
+        known.append(f'• {name}{tag} — писал {ago}')
+    if known:
+        parts.append(f'👀 Замечены ботом ({len(known)}):')
+        parts += known[:50]
+    else:
+        parts.append('👀 Пока никто не писал с момента запуска.')
+
+    return '\n'.join(parts)[:4000] if parts else 'Не смог собрать состав.'
 
 # ---------------- медиа-хелперы ----------------
 STICKER_EMOJI = {
@@ -649,7 +713,8 @@ async def on_text(message: Message):
             upsert_member(message.chat.id, message.from_user)
         add_chat_log(message.chat.id, name or 'чел', text)
         if is_members_request(text):
-            await message.reply(fmt_members(get_members(message.chat.id))[:4000])
+            roster = await build_full_roster(message)
+            await message.reply(roster)
             return
         if not is_addressed(message):
             return
