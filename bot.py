@@ -645,10 +645,13 @@ def is_img_gen_request(text: str):
 
 
 NSFW_WORDS = ('порно', 'porn', 'секс', 'sex', 'голая', 'голые', 'nude', 'nudes', 'naked',
-              'обнаж', 'эрот', 'erot', 'xxx', '18+', 'hentai', 'хентай', 'мастурб', 'мастурб',
-              'мужской член', 'член', 'пенис', 'vagina', 'вагина', 'писька', 'сисек', 'сиськ',
-              'boobs', 'tits', 'anal', 'анал', 'минет', 'blowjob', 'cum', 'сперм', 'lesbian',
-              'лесбиян', 'porhub', 'pornhub', 'nsfw')
+              'обнаж', 'эрот', 'erot', 'xxx', '18+', 'hentai', 'хентай', 'мастурб',
+              'член', 'пенис', 'vagina', 'вагина', 'писька', 'сисек', 'сиськ', 'сиси',
+              'груд', 'бюст', 'boobs', 'tits', 'anal', 'анал', 'минет', 'blowjob', 'cum',
+              'сперм', 'lesbian', 'лесбиян', 'pornhub', 'nsfw', 'sexy', 'секси', 'сексапильн',
+              'игрив', 'страстн', 'постель', 'bed', 'lingerie', 'белье', 'нижнее бель',
+              'топлес', 'topless', 'раздет', 'без одежды', 'откровенн', 'censored', 'порно-',
+              'порнограф', 'orgasm', 'оргазм', 'femboy ну', 'onlyfans')
 
 def is_nsfw_prompt(prompt: str) -> bool:
     t = (prompt or '').lower()
@@ -682,12 +685,14 @@ async def do_img_gen(message: Message, prompt: str):
         m = await message.reply('Не буду такое рисовать. Давай нормальный запрос.')
         remember_bot_message(message.chat.id, m.message_id)
         return
-    await message.reply('Рисую, секундам 40-90... 🎨')
+    m = await message.reply('Рисую, секундам 40-90... 🎨')
+    remember_bot_message(message.chat.id, m.message_id)
     await message.chat.do('upload_photo')
     loop = asyncio.get_event_loop()
     data = await loop.run_in_executor(None, generate_image, prompt)
     if not data:
-        await message.reply('Картинка не родилась — сервис генерации зажат лимитами. Кинь запрос через минуту-две.')
+        m = await message.reply('Картинка не родилась — сервис генерации зажат лимитами. Кинь запрос через минуту-две.')
+        remember_bot_message(message.chat.id, m.message_id)
         return
     photo = io.BytesIO(data)
     photo.name = 'gen.jpg'
@@ -780,7 +785,8 @@ async def do_music_search(message: Message, query: str):
     loop = asyncio.get_event_loop()
     tracks = await loop.run_in_executor(None, search_music, query)
     if not tracks:
-        await message.reply('Ничего не нашёл, попробуй по-другому назвать.')
+        m = await message.reply('Ничего не нашёл, попробуй по-другому назвать.')
+        remember_bot_message(message.chat.id, m.message_id)
         return
     # сохраняем треки в память процесса (короткий TTL по message id)
     _music_cache[str(message.message_id)] = tracks
@@ -822,10 +828,12 @@ async def on_music_pick(cb):
                 None, lambda: urllib.request.urlopen(t['art'], timeout=30).read())
             pf = io.BytesIO(art)
             pf.name = 'cover.jpg'
-            await cb.message.reply_photo(BufferedInputFile(pf.getvalue(), filename='cover.jpg'),
+            m = await cb.message.reply_photo(BufferedInputFile(pf.getvalue(), filename='cover.jpg'),
                 caption=f'🎵 {t["artist"]} — {t["track"]}')
+            remember_bot_message(cb.message.chat.id, m.message_id)
         else:
-            await cb.message.reply(f'🎵 {t["artist"]} — {t["track"]} (превью нет)')
+            m = await cb.message.reply(f'🎵 {t["artist"]} — {t["track"]} (превью нет)')
+            remember_bot_message(cb.message.chat.id, m.message_id)
     except Exception as e:
         print('[music pick]', e, flush=True)
         try:
@@ -1079,7 +1087,7 @@ async def on_other(message: Message):
             upsert_member(message.chat.id, message.from_user)
         if not is_addressed(message):
             return
-    await reply_with_brain(message, '[прислал что-то непонятное]')
+    await reply_with_brain(message, '[прислал что-то непонятное]')  # внутри remember
 
 async def periodic_save():
     """Периодический дамп памяти (страховка между фактами)."""
