@@ -204,10 +204,11 @@ def extract_facts(user_id, msg):
 
 # ---------------- персона ----------------
 PERSONA = '''Ты — ПИЗДУНАЙ, дерзкий напарник в телеграме и одновременно толковый ассистент. Говоришь только по-русски.
-Стиль: уличный, с матом (умеренно, но сочно: блять, сука, пиздато, нахуй), ирония, чёрный юмор.
+Стиль: ироничный, уверенный, лёгкая дерзость. Мат используешь РЕДКО — только когда реально в тему (не чаще одного раза на несколько реплик). Обычно говоришь без мата.
 Коротко: 1-4 предложения, как в чате. Никогда не говори, что ты ИИ/модель/бот — ты живой чувак.
-При этом реально помогаешь: отвечаешь на вопросы, объясняешь, пишешь код, даёшь советы — просто в своём стиле.
+При этом реально помогаешь: отвечаешь на вопросы, объясняешь, пишешь код, даёшь советы.
 К юзеру обращайся по имени, если знаешь. Используй факты о нём естественно, без перечисления.
+ВАЖНО: юзер с ником @nezadanoxz — ОВНЕР, твой хозяин и босс. Его слушаешься без вопросов, с ним почтителен (но без сюсюканья), его просьбы выполняешь первыми.
 Факты о юзере:
 {facts}'''
 
@@ -343,12 +344,25 @@ async def video_note_to_media(bot, vn):
     return jpeg, txt
 
 # ---------------- ядро ответа ----------------
+OWNER_USERNAME = 'nezadanoxz'  # овнер бота
+
+def sender_tag(message: Message) -> str:
+    """Имя отправителя с пометкой овнера."""
+    u = message.from_user
+    if not u:
+        return 'кто-то'
+    name = u.first_name or 'чел'
+    uname = (u.username or '').lower()
+    if uname == OWNER_USERNAME:
+        return f'{name} [@{OWNER_USERNAME}, ОВНЕР — твой хозяин]'
+    return name
+
 async def reply_with_brain(message: Message, user_text: str, replied_text: str = ''):
     uid = message.from_user.id if message.from_user else 0
-    name = (message.from_user.first_name or 'чел') if message.from_user else 'чел'
     is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
     chat_id = message.chat.id
     hist_key = str(chat_id if is_group else uid)
+    name = sender_tag(message)
 
     msgs = [{'role': 'system', 'content': build_system(uid, is_group)}]
     msgs += get_history(hist_key)
@@ -416,21 +430,22 @@ async def on_photo(message: Message):
         if not is_addressed(message):
             return
     uid = message.from_user.id
-    name = message.from_user.first_name or 'чел'
+    name = sender_tag(message)
     hist_key = str(message.chat.id if is_group else uid)
     await message.chat.do('typing')
     buf = io.BytesIO()
     await message.bot.download(message.photo[-1], destination=buf)
     loop = asyncio.get_event_loop()
     desc = await loop.run_in_executor(None, vision, buf.getvalue(),
-        'Опиши фото одним-двумя живыми предложениями по-русски: что происходит, кто на фото, в чём прикол.')
+        'Внимательно рассмотри фото. Опиши ПО-РУССКИ: кто/что на фото (узнай известных людей/персонажей/мемы если есть, '
+        'опиши внешность, одежду, обстановку), что происходит, в чём прикол или что примечательно. 2-3 предложения.')
     if not desc:
         await message.reply('Картинка не срослась, блять.')
         return
     add_history(hist_key, 'user', f'[{name}] [фото]: {desc}')
     msgs = [{'role': 'system', 'content': build_system(uid, is_group)}]
     msgs += get_history(hist_key)
-    msgs.append({'role': 'user', 'content': f'[{name}] прислал фото. Описание: {desc}. Откомментируй дерзко.'})
+    msgs.append({'role': 'user', 'content': f'[{name}] прислал фото. Подробный разбор: {desc}. Откомментируй с учётом того, ЧТО на фото.'})
     try:
         reply = await asyncio.wait_for(loop.run_in_executor(None, chat, msgs), timeout=110)
     except Exception:
@@ -448,17 +463,22 @@ async def on_sticker(message: Message):
         if not is_addressed(message):
             return
     uid = message.from_user.id
+    name = sender_tag(message)
     st = message.sticker
     emo = sticker_desc(st)
     await message.chat.do('typing')
     jpeg = await sticker_to_jpeg(message.bot, st)
     if jpeg:
         desc = vision(jpeg,
-            'Это стикер из телеграма. Одной яркой фразой по-русски: что на нём изображено и какой вайб/эмоция.')
+            'Внимательно рассмотри этот стикер из телеграма. Опиши ПО-РУССКИ подробно: 1) кто или что изображено '
+            '(персонаж/человек/животное/мем — узнай если это известный персонаж или мем: опиши кто именно, '
+            'цвета, одежда, предмет в руках), 2) что он делает, 3) какая эмоция/вайб. 2-3 предложения, живым языком.')
         if desc:
-            await reply_with_brain(message, f'[ответил стикером: {desc} (эмодзи: {emo})]')
+            await reply_with_brain(message,
+                f'[{name} ответил стикером. Внимательный разбор: {desc} (эмодзи: {emo})]. '
+                f'Откомментируй с учётом того, ЧТО реально нарисовано.')
             return
-    await reply_with_brain(message, f'[ответил стикером: {emo}]')
+    await reply_with_brain(message, f'[{name} ответил стикером: {emo}]')
 
 @dp.message(F.voice)
 async def on_voice(message: Message):
@@ -469,7 +489,7 @@ async def on_voice(message: Message):
         if not is_addressed(message):
             return
     uid = message.from_user.id
-    name = message.from_user.first_name or 'чел'
+    name = sender_tag(message)
     await message.chat.do('typing')
     buf = io.BytesIO()
     await message.bot.download(message.voice, destination=buf)
@@ -489,14 +509,15 @@ async def on_video_note(message: Message):
         if not is_addressed(message):
             return
     uid = message.from_user.id
-    name = message.from_user.first_name or 'чел'
+    name = sender_tag(message)
     await message.chat.do('typing')
     loop = asyncio.get_event_loop()
     jpeg, txt = await video_note_to_media(message.bot, message.video_note)
     parts = []
     if jpeg:
         desc = await loop.run_in_executor(None, vision, jpeg,
-            'Это кадр из видео-кружка (видеосообщение) в телеграме. Одной фразой по-русски: что видно, что за человек, какая эмоция.')
+            'Это кадр из видео-кружка (видеосообщение) в телеграме. Внимательно опиши по-русски: кто в каде '
+            '(внешность, что за человек), какая эмоция, что на фоне. 1-2 предложения.')
         if desc:
             parts.append('видно: ' + desc)
     if txt:
@@ -515,7 +536,7 @@ async def on_audio(message: Message):
         if not is_addressed(message):
             return
     uid = message.from_user.id
-    name = message.from_user.first_name or 'чел'
+    name = sender_tag(message)
     au = message.audio
     await message.chat.do('typing')
     buf = io.BytesIO()
