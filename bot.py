@@ -1062,8 +1062,24 @@ async def do_say(message: Message, text: str):
         m = await message.reply('Кружок не собрался, попробуй ещё раз.')
         remember_bot_message(message.chat.id, m.message_id)
         return
-    m = await message.reply_video_note(BufferedInputFile(data, filename='circle.mp4'))
-    remember_bot_message(message.chat.id, m.message_id)
+    try:
+        m = await message.reply_video_note(BufferedInputFile(data, filename='circle.mp4'))
+        remember_bot_message(message.chat.id, m.message_id)
+    except Exception as e:
+        print('[circle] vn fail, voice fallback:', repr(e)[:120], flush=True)
+        # в группе кружки запрещены настройками → кидаем обычное голосовое (тем же аудио из mp4)
+        try:
+            voice_mp3 = os.path.join(BASE, 'tmp_tts.mp3')
+            with open(voice_mp3, 'rb') as f:
+                voice_data = f.read()
+            if len(voice_data) > 1000:
+                m = await message.reply_voice(BufferedInputFile(voice_data, filename='voice.ogg'))
+                remember_bot_message(message.chat.id, m.message_id)
+            else:
+                m = await message.reply('Кружки в этой группе запрещены настройками, а голосовое не собралось.')
+                remember_bot_message(message.chat.id, m.message_id)
+        except Exception as e2:
+            print('[circle] voice fallback also fail:', repr(e2)[:120], flush=True)
 
 
 def extract_replied_text(message: Message) -> str:
