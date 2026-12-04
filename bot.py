@@ -1,23 +1,26 @@
 # -*- coding: utf-8 -*-
 """
-ПИЗДУНАЙ — ТГ-бот: пиздабол + ИИ-ассистент с памятью.
-Мозг: niceai.rest glm-5.4 (текст + vision).
-В личке отвечает на всё. В группах — только на триггеры:
-  'пиздун', '@pizdunai_bot', реплай на его сообщение.
-Ведёт базу участников чата и последние сообщения (контекст).
-Память: SQLite — факты о юзерах.
+ПИЗДУНАЙ v5 — ТГ-бот: пиздабол + ИИ-ассистент с памятью.
+Мозг: niceai.rest glm-5.4 (текст + vision, ретраи).
+Слух: faster-whisper tiny (голосовые, кружки, музыка).
+Зрение: фото + кружки (кадр) + стикеры (thumbnail).
+В группах: триггеры 'пиздун'/'@pizdunai_bot'/реплай; «кто в чате» без триггера.
+Persistence: база памяти сбрасывается при пересоздании runner'а (эфемерная),
+  поэтому каждые N сообщений бот дампит память в artifact-каталог (если задан PERSIST_DIR).
 """
-import asyncio, base64, io, json, os, re, sqlite3, sys, time
+import asyncio, base64, io, json, os, re, sqlite3, subprocess, sys, time
 import urllib.request
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode, ChatType
 from aiogram.types import Message
+from PIL import Image
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE, 'memory.db')
 CFG_PATH = os.path.join(BASE, 'config.json')
+PERSIST_DIR = os.environ.get('PERSIST_DIR', '')  # опц. каталог для дампа памяти
 
 CFG = json.load(open(CFG_PATH, encoding='utf-8')) if os.path.exists(CFG_PATH) else {}
 BOT_TOKEN = os.environ.get('BOT_TOKEN') or CFG.get('bot_token') or ''
@@ -29,20 +32,70 @@ BOT_USERNAME = (CFG.get('bot_username') or 'pizdunai_bot').lower()
 BOT_ID = CFG.get('bot_id') or 9125591967
 
 if not BOT_TOKEN:
-    print('=== НЕТ ТОКЕНА. Впиши bot_token в config.json и перезапусти. ===')
+    print('=== НЕТ ТОКЕНА ===', flush=True)
     sys.exit(1)
 
-# ---------------- LLM ----------------
-def chat(messages, temperature=0.9, max_tokens=1500):
+FFMPEG = None
+try:
+    import imageio_ffmpeg
+    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:
+    pass
+
+# ---------------- whisper (ленивая загрузка) ----------------
+_whisper_model = None
+
+def get_whisper():
+    global _whisper_model
+    if _whisper_model is None:
+        from faster_whisper import WhisperModel
+        print('[whisper] loading tiny...', flush=True)
+        _whisper_model = WhisperModel('tiny', device='cpu', compute_type='int8')
+        print('[whisper] loaded', flush=True)
+    return _whisper_model
+
+def transcribe(audio_bytes, src_ext='.ogg'):
+    """ogg/wav/mp3 байты → текст. Пусто при ошибке."""
+    try:
+        src = os.path.join(BASE, 'tmp_audio' + src_ext)
+        with open(src, 'wb') as f:
+            f.write(audio_bytes)
+        # faster-whisper требует wav PCM — конвертим через ffmpeg
+        wav = os.path.join(BASE, 'tmp_audio16.wav')
+        if FFMPEG:
+            subprocess.run([FFMPEG, '-y', '-i', src, '-ar', '16000', '-ac', '1', wav],
+                           capture_output=True, timeout=60)
+        else:
+            wav = src
+        model = get_whisper()
+        segments, info = model.transcribe(wav, language='ru')
+        txt = ' '.join(s.text.strip() for s in segments).strip()
+        print('[whisper]', repr(txt[:120]), flush=True)
+        return txt
+    except Exception as e:
+        print('[whisper err]', e, flush=True)
+        return ''
+
+# ---------------- LLM (с ретраями) ----------------
+def chat(messages, temperature=0.9, max_tokens=1500, retries=2):
     body = json.dumps({'model': TEXT_MODEL, 'messages': messages,
                        'temperature': temperature, 'max_tokens': max_tokens}).encode('utf-8')
-    req = urllib.request.Request(API_BASE + '/chat/completions', data=body,
-                                 headers={'Content-Type': 'application/json',
-                                          'Authorization': 'Bearer ' + API_KEY,
-                                          'User-Agent': 'Mozilla/5.0'})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        d = json.loads(r.read().decode('utf-8'))
-    return (d['choices'][0]['message'].get('content') or '').strip()
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(API_BASE + '/chat/completions', data=body,
+                                         headers={'Content-Type': 'application/json',
+                                                  'Authorization': 'Bearer ' + API_KEY,
+                                                  'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                d = json.loads(r.read().decode('utf-8'))
+            return (d['choices'][0]['message'].get('content') or '').strip()
+        except Exception as e:
+            last_err = e
+            print('[chat retry %d]' % attempt, e, flush=True)
+            time.sleep(2)
+    print('[chat FAIL]', last_err, flush=True)
+    return ''
 
 def vision(jpeg_bytes, prompt):
     b64 = base64.b64encode(jpeg_bytes).decode()
@@ -50,11 +103,10 @@ def vision(jpeg_bytes, prompt):
         {'type': 'text', 'text': prompt},
         {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + b64}},
     ]}]
-    try:
-        return chat(messages, temperature=0.6, max_tokens=500)
-    except Exception as e:
-        print('[vision]', e, flush=True)
-        return None
+    out = chat(messages, temperature=0.6, max_tokens=500)
+    if not out:
+        print('[vision] empty result', flush=True)
+    return out or None
 
 # ---------------- память ----------------
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -140,17 +192,15 @@ def extract_facts(user_id, msg):
         raw = chat([
             {'role': 'system', 'content': 'Ты возвращаешь только JSON без пояснений.'},
             {'role': 'user', 'content': FACT_PROMPT.replace('{msg}', msg[:800])},
-        ], temperature=0.1, max_tokens=300)
+        ], temperature=0.1, max_tokens=300, retries=1)
         m = re.search(r'\{.*\}', raw, re.S)
         if m:
             facts = json.loads(m.group(0)).get('facts', [])
             if isinstance(facts, list) and facts:
                 add_facts(user_id, facts)
-                print('[facts +%d] %s' % (len(facts), facts), flush=True)
-                return facts
+                print('[facts +%d]' % len(facts), flush=True)
     except Exception as e:
         print('[facts]', e, flush=True)
-    return []
 
 # ---------------- персона ----------------
 PERSONA = '''Ты — ПИЗДУНАЙ, дерзкий напарник в телеграме и одновременно толковый ассистент. Говоришь только по-русски.
@@ -174,7 +224,6 @@ def build_system(uid, is_group=False):
 
 # ---------------- триггеры групп ----------------
 def is_addressed(message: Message) -> bool:
-    """В группе — только по триггеру. В личке — всегда True."""
     ct = message.chat.type
     if ct == ChatType.PRIVATE:
         return True
@@ -207,7 +256,7 @@ def fmt_members(rows):
         lines.append(f'• {name}{tag} — {ago}')
     return f'В чате замечены {len(rows)} чел(ов):\n' + '\n'.join(lines)
 
-# ---------------- стикеры ----------------
+# ---------------- медиа-хелперы ----------------
 STICKER_EMOJI = {
     '😂': 'ржачный смайл', '💀': 'череп', '🔥': 'огонь', '👍': 'палец вверх',
     '😎': 'тип в очках', '🤡': 'клоун', '😭': 'ревущий', '🗿': 'моаи',
@@ -220,19 +269,32 @@ def sticker_desc(st):
     e = (st.emoji or '').strip()
     return STICKER_EMOJI.get(e, ('стикер ' + e) if e else 'стикер без эмодзи')
 
-import subprocess
-from PIL import Image
+def image_bytes_to_jpeg(data):
+    im = Image.open(io.BytesIO(data)).convert('RGBA')
+    bg = Image.new('RGBA', im.size, (255, 255, 255, 255))
+    im = Image.alpha_composite(bg, im).convert('RGB')
+    out = io.BytesIO()
+    im.save(out, 'JPEG', quality=90)
+    return out.getvalue()
 
-FFMPEG = None
-try:
-    import imageio_ffmpeg
-    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
-except Exception:
-    pass
+def webm_first_frame(data):
+    """webm/видео байты → первый кадр JPEG."""
+    if not FFMPEG:
+        return None
+    try:
+        src = os.path.join(BASE, 'tmp_vid')
+        dst = os.path.join(BASE, 'tmp_frame.jpg')
+        with open(src, 'wb') as f:
+            f.write(data)
+        subprocess.run([FFMPEG, '-y', '-i', src, '-frames:v', '1', '-q:v', '3', dst],
+                       capture_output=True, timeout=30)
+        with open(dst, 'rb') as f:
+            return f.read()
+    except Exception as e:
+        print('[webm frame]', e, flush=True)
+        return None
 
 async def sticker_to_jpeg(bot, st):
-    """Возвращает JPEG/PNG байты картинки стикера для vision. None если не вышло."""
-    # 1) thumbnail — статичная превьюшка у анимированных/видео стикеров (tgs/webm)
     th = getattr(st, 'thumbnail', None)
     if th:
         try:
@@ -240,15 +302,9 @@ async def sticker_to_jpeg(bot, st):
             await bot.download(th, destination=buf)
             data = buf.getvalue()
             if data:
-                im = Image.open(io.BytesIO(data)).convert('RGBA')
-                bg = Image.new('RGBA', im.size, (255, 255, 255, 255))
-                im = Image.alpha_composite(bg, im).convert('RGB')
-                out = io.BytesIO()
-                im.save(out, 'JPEG', quality=90)
-                return out.getvalue()
+                return image_bytes_to_jpeg(data)
         except Exception as e:
             print('[thumb]', e, flush=True)
-    # 2) сам файл (статичные webp/png)
     buf = io.BytesIO()
     try:
         await bot.download(st, destination=buf)
@@ -257,32 +313,39 @@ async def sticker_to_jpeg(bot, st):
         return None
     data = buf.getvalue()
     try:
-        im = Image.open(io.BytesIO(data)).convert('RGBA')
-        bg = Image.new('RGBA', im.size, (255, 255, 255, 255))
-        im = Image.alpha_composite(bg, im).convert('RGB')
-        out = io.BytesIO()
-        im.save(out, 'JPEG', quality=88)
-        return out.getvalue()
+        return image_bytes_to_jpeg(data)
     except Exception:
         pass
     if FFMPEG and data[:4] == b'\x1aE\xdf\xa3':
-        try:
-            src = os.path.join(BASE, 'tmp_stick.webm')
-            dst = os.path.join(BASE, 'tmp_stick.jpg')
-            with open(src, 'wb') as f:
-                f.write(data)
-            subprocess.run([FFMPEG, '-y', '-i', src, '-frames:v', '1', '-q:v', '3', dst],
-                           capture_output=True, timeout=30)
-            with open(dst, 'rb') as f:
-                return f.read()
-        except Exception as e:
-            print('[sticker webm]', e, flush=True)
+        return webm_first_frame(data)
     return None
+
+async def video_note_to_media(bot, vn):
+    """Кружок → (кадр_jpeg, аудио_текст)."""
+    buf = io.BytesIO()
+    await bot.download(vn, destination=buf)
+    data = buf.getvalue()
+    if not FFMPEG:
+        return None, ''
+    src = os.path.join(BASE, 'tmp_vn.mp4')
+    with open(src, 'wb') as f:
+        f.write(data)
+    frame = os.path.join(BASE, 'tmp_vn_frame.jpg')
+    audio = os.path.join(BASE, 'tmp_vn.ogg')
+    subprocess.run([FFMPEG, '-y', '-i', src, '-frames:v', '1', '-q:v', '4', frame],
+                   capture_output=True, timeout=60)
+    subprocess.run([FFMPEG, '-y', '-i', src, '-vn', '-c:a', 'libopus', audio],
+                   capture_output=True, timeout=120)
+    jpeg = open(frame, 'rb').read() if os.path.exists(frame) else None
+    txt = ''
+    if os.path.exists(audio):
+        txt = transcribe(open(audio, 'rb').read(), '.ogg')
+    return jpeg, txt
 
 # ---------------- ядро ответа ----------------
 async def reply_with_brain(message: Message, user_text: str, replied_text: str = ''):
     uid = message.from_user.id if message.from_user else 0
-    name = message.from_user.first_name or 'чел' if message.from_user else 'чел'
+    name = (message.from_user.first_name or 'чел') if message.from_user else 'чел'
     is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
     chat_id = message.chat.id
     hist_key = str(chat_id if is_group else uid)
@@ -312,16 +375,48 @@ async def reply_with_brain(message: Message, user_text: str, replied_text: str =
     asyncio.get_event_loop().create_task(asyncio.to_thread(extract_facts, uid, user_text))
     await message.reply(reply[:4000])
 
+def extract_replied_text(message: Message) -> str:
+    r = message.reply_to_message
+    if not r:
+        return ''
+    if r.text:
+        return r.text
+    if r.caption:
+        return r.caption
+    if r.sticker:
+        return '[стикер: ' + sticker_desc(r.sticker) + ']'
+    if r.photo:
+        return '[фото]'
+    if r.voice:
+        return '[голосовое]'
+    if r.video_note:
+        return '[кружок]'
+    if r.audio:
+        return '[аудио]'
+    return ''
+
+async def media_describe_vision(message: Message, jpeg: bytes, kind: str, prompt: str) -> str:
+    desc = vision(jpeg, prompt)
+    if not desc:
+        await message.reply(f'{kind} не срослась, блять.')
+        return ''
+    return desc
+
 # ---------------- handlers ----------------
 dp = Dispatcher()
 
 @dp.message(F.photo)
 async def on_photo(message: Message):
-    if not is_addressed(message):
-        return
+    is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    if is_group:
+        if message.from_user:
+            upsert_member(message.chat.id, message.from_user)
+        if message.caption:
+            add_chat_log(message.chat.id, message.from_user.first_name or 'чел', '[фото] ' + message.caption)
+        if not is_addressed(message):
+            return
     uid = message.from_user.id
     name = message.from_user.first_name or 'чел'
-    is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
     hist_key = str(message.chat.id if is_group else uid)
     await message.chat.do('typing')
     buf = io.BytesIO()
@@ -346,14 +441,13 @@ async def on_photo(message: Message):
 
 @dp.message(F.sticker)
 async def on_sticker(message: Message):
-    # стикер в группе отвечаем только если адресован; в личке — всегда
-    if not is_addressed(message):
-        # всё равно запоминаем юзера
+    is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    if is_group:
         if message.from_user:
             upsert_member(message.chat.id, message.from_user)
-        return
+        if not is_addressed(message):
+            return
     uid = message.from_user.id
-    name = message.from_user.first_name or 'чел'
     st = message.sticker
     emo = sticker_desc(st)
     await message.chat.do('typing')
@@ -366,13 +460,79 @@ async def on_sticker(message: Message):
             return
     await reply_with_brain(message, f'[ответил стикером: {emo}]')
 
-@dp.message(F.voice | F.video_note)
+@dp.message(F.voice)
 async def on_voice(message: Message):
-    if not is_addressed(message):
+    is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    if is_group:
         if message.from_user:
             upsert_member(message.chat.id, message.from_user)
-        return
-    await reply_with_brain(message, '[кинул голосовое/кружок, я глухой пока]')
+        if not is_addressed(message):
+            return
+    uid = message.from_user.id
+    name = message.from_user.first_name or 'чел'
+    await message.chat.do('typing')
+    buf = io.BytesIO()
+    await message.bot.download(message.voice, destination=buf)
+    loop = asyncio.get_event_loop()
+    txt = await loop.run_in_executor(None, transcribe, buf.getvalue(), '.ogg')
+    if txt:
+        await reply_with_brain(message, f'[голосовое от {name}, расшифровка]: «{txt}»')
+    else:
+        await reply_with_brain(message, f'[{name} кинул голосовое, не разобрал ни слова]')
+
+@dp.message(F.video_note)
+async def on_video_note(message: Message):
+    is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    if is_group:
+        if message.from_user:
+            upsert_member(message.chat.id, message.from_user)
+        if not is_addressed(message):
+            return
+    uid = message.from_user.id
+    name = message.from_user.first_name or 'чел'
+    await message.chat.do('typing')
+    loop = asyncio.get_event_loop()
+    jpeg, txt = await video_note_to_media(message.bot, message.video_note)
+    parts = []
+    if jpeg:
+        desc = await loop.run_in_executor(None, vision, jpeg,
+            'Это кадр из видео-кружка (видеосообщение) в телеграме. Одной фразой по-русски: что видно, что за человек, какая эмоция.')
+        if desc:
+            parts.append('видно: ' + desc)
+    if txt:
+        parts.append('говорит: «' + txt + '»')
+    if parts:
+        await reply_with_brain(message, f'[кружок от {name}: ' + '; '.join(parts) + ']')
+    else:
+        await reply_with_brain(message, f'[{name} кинул кружок, ничего не разобрал]')
+
+@dp.message(F.audio)
+async def on_audio(message: Message):
+    is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    if is_group:
+        if message.from_user:
+            upsert_member(message.chat.id, message.from_user)
+        if not is_addressed(message):
+            return
+    uid = message.from_user.id
+    name = message.from_user.first_name or 'чел'
+    au = message.audio
+    await message.chat.do('typing')
+    buf = io.BytesIO()
+    await message.bot.download(au, destination=buf)
+    loop = asyncio.get_event_loop()
+    txt = await loop.run_in_executor(None, transcribe, buf.getvalue(),
+                                     '.mp3' if (au.mime_type or '').find('mpeg') >= 0 else '.ogg')
+    title = au.title or au.file_name or 'без названия'
+    performer = au.performer or ''
+    head = f'{performer} — {title}' if performer else title
+    if txt:
+        await reply_with_brain(message,
+            f'[музыка от {name}: «{head}», длительность {au.duration // 60}:{au.duration % 60:02d}, '
+            f'в треке поётся: «{txt[:300]}...»]. Откомментируй трек и слова.')
+    else:
+        await reply_with_brain(message,
+            f'[музыка от {name}: «{head}», {au.duration // 60}:{au.duration % 60:02d}, слов не расслышал]. Откомментируй.')
 
 @dp.message(F.text)
 async def on_text(message: Message):
@@ -380,13 +540,10 @@ async def on_text(message: Message):
     name = message.from_user.first_name if message.from_user else 'чел'
     is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
 
-    # база участников и лог чата — для всех сообщений в группе
     if is_group:
         if message.from_user:
             upsert_member(message.chat.id, message.from_user)
         add_chat_log(message.chat.id, name or 'чел', text)
-        # «кто в чате» — отвечаем только по триггеру, но список пусть работает мягче:
-        # прямой вопрос «кто в чате» без триггера тоже обработаем
         if is_members_request(text):
             await message.reply(fmt_members(get_members(message.chat.id))[:4000])
             return
@@ -405,28 +562,14 @@ async def on_other(message: Message):
             return
     await reply_with_brain(message, '[прислал что-то непонятное]')
 
-def extract_replied_text(message: Message) -> str:
-    r = message.reply_to_message
-    if not r:
-        return ''
-    if r.text:
-        return r.text
-    if r.caption:
-        return r.caption
-    if r.sticker:
-        return '[стикер: ' + sticker_desc(r.sticker) + ']'
-    if r.photo:
-        return '[фото]'
-    return ''
-
 async def main():
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     me = await bot.get_me()
     global BOT_USERNAME, BOT_ID
     BOT_USERNAME = (me.username or BOT_USERNAME).lower()
     BOT_ID = me.id
-    print(f'=== ПИЗДУНАЙ запущен: @{me.username} (id {me.id}) ===', flush=True)
-    print(f'Модель: {TEXT_MODEL} / vision: {VISION_MODEL}', flush=True)
+    print(f'=== ПИЗДУНАЙ v5 запущен: @{me.username} (id {me.id}) ===', flush=True)
+    print(f'Модель: {TEXT_MODEL} / vision: {VISION_MODEL} / whisper: tiny', flush=True)
     await dp.start_polling(bot)
 
 if __name__ == '__main__':
