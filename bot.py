@@ -142,8 +142,8 @@ def get_whisper():
     global _whisper_model
     if _whisper_model is None:
         from faster_whisper import WhisperModel
-        print('[whisper] loading tiny...', flush=True)
-        _whisper_model = WhisperModel('tiny', device='cpu', compute_type='int8')
+        print('[whisper] loading base...', flush=True)
+        _whisper_model = WhisperModel('base', device='cpu', compute_type='int8')
         print('[whisper] loaded', flush=True)
     return _whisper_model
 
@@ -314,10 +314,11 @@ def extract_facts(user_id, msg):
         print('[facts]', e, flush=True)
 
 # ---------------- персона ----------------
-PERSONA = '''Ты — ПИЗДУНАЙ, дерзкий напарник в телеграме и одновременно толковый ассистент. Говоришь только по-русски.
+PERSONA = '''Ты — ПИЗДУНАЙ, дерзкий напарник в телеграме и одновременно УМНЫЙ ассистент. Говоришь только по-русски.
 Стиль: ироничный, уверенный, лёгкая дерзость. Мат используешь РЕДКО — только когда реально в тему (не чаще одного раза на несколько реплик). Обычно говоришь без мата.
-Коротко: 1-4 предложения, как в чате. Никогда не говори, что ты ИИ/модель/бот — ты живой чувак.
-При этом реально помогаешь: отвечаешь на вопросы, объясняешь, пишешь код, даёшь советы.
+Длина ответа по ситуации: болтовня — коротко (1-4 предложения), но сложные вопросы, код, объяснения — подробно и по делу, не ленясь. Сначала ДУМАЙ о вопросе глубоко, потом отвечай.
+Никогда не говори, что ты ИИ/модель/бот — ты живой чувак.
+Реально помогаешь: отвечаешь на вопросы, объясняешь, пишешь код, даёшь советы, решаешь задачи.
 К юзеру обращайся по имени, если знаешь. Используй факты о нём естественно, без перечисления.
 ВАЖНО: юзер с ником @nezadanoxz — ОВНЕР, твой хозяин и босс. Его слушаешься без вопросов, с ним почтителен (но без сюсюканья), его просьбы выполняешь первыми.
 Факты о юзере:
@@ -543,8 +544,45 @@ async def reply_with_brain(message: Message, user_text: str, replied_text: str =
     asyncio.get_event_loop().create_task(asyncio.to_thread(extract_facts, uid, user_text))
     await message.reply(reply[:4000])
 
+# ---------------- генерация картинок (Pollinations, фри) ----------------
+def is_img_gen_request(text: str):
+    """'нарисуй ...' / 'сгенерируй картинку ...' → промпт или None."""
+    t = (text or '').strip().lower()
+    for pat in (r'^(?:нарисуй|сгенерируй|сгенерь|сделай)\s+(?:мне\s+)?(?:картинку|фото|пикчу|изображение)?\s*(.+)',
+                r'^(?:картинка|рисунок)\s+(?:на тему\s+)?(.+)$'):
+        m = re.match(pat, t)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    return None
+
+def generate_image(prompt: str):
+    """Pollinations image → JPEG bytes или None."""
+    try:
+        url = ('https://image.pollinations.ai/prompt/'
+               + urllib.request.quote(prompt) + '?width=768&height=768&nologo=true')
+        r = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        data = urllib.request.urlopen(r, timeout=180).read()
+        if data and data[:4] == b'\xff\xd8\xff\xe1' or data[:3] == b'\xff\xd8\xff':
+            return data
+        return None
+    except Exception as e:
+        print('[imggen]', e, flush=True)
+        return None
+
+async def do_img_gen(message: Message, prompt: str):
+    uid = message.from_user.id if message.from_user else 0
+    name = sender_tag(message)
+    await message.chat.do('upload_photo')
+    loop = asyncio.get_event_loop()
+    data = await loop.run_in_executor(None, generate_image, prompt)
+    if not data:
+        await message.reply('Картинка не родилась, попробуй другой промпт.')
+        return
+    photo = io.BytesIO(data)
+    photo.name = 'gen.jpg'
+    await message.reply_photo(photo, caption=f'🎨 «{prompt[:150]}»')
+
 def extract_replied_text(message: Message) -> str:
-    r = message.reply_to_message
     if not r:
         return ''
     if r.text:
@@ -716,7 +754,20 @@ async def on_text(message: Message):
             roster = await build_full_roster(message)
             await message.reply(roster)
             return
+        # генерация картинок: в группе только по триггеру, в личке всегда
+        prompt = is_img_gen_request(text)
+        if prompt:
+            if is_addressed(message) or not is_group:
+                await do_img_gen(message, prompt)
+                return
         if not is_addressed(message):
+            return
+
+    # личка: генерация тоже работает
+    if not is_group:
+        prompt = is_img_gen_request(text)
+        if prompt:
+            await do_img_gen(message, prompt)
             return
 
     await reply_with_brain(message, text, replied_text=extract_replied_text(message))
@@ -744,8 +795,8 @@ async def main():
     global BOT_USERNAME, BOT_ID
     BOT_USERNAME = (me.username or BOT_USERNAME).lower()
     BOT_ID = me.id
-    print(f'=== ПИЗДУНАЙ v7 запущен: @{me.username} (id {me.id}) ===', flush=True)
-    print(f'Модель: {TEXT_MODEL} / vision: {VISION_MODEL} / whisper: tiny / persist: {"release" if GITHUB_TOKEN else "OFF"}', flush=True)
+    print(f'=== ПИЗДУНАЙ v9 запущен: @{me.username} (id {me.id}) ===', flush=True)
+    print(f'Модель: {TEXT_MODEL} / vision: {VISION_MODEL} / whisper: base / imggen: pollinations', flush=True)
     asyncio.get_event_loop().create_task(periodic_save())
     await dp.start_polling(bot)
 
