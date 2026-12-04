@@ -736,30 +736,61 @@ def image_nsfw_check(jpeg_bytes) -> bool:
         return False  # при сбое не блокируем
 
 
+FLUX_SPACE = 'https://black-forest-labs-flux-1-schnell.hf.space/'
+
 def generate_image(prompt: str, seed=None):
-    """Pollinations image → JPEG bytes. Safe-промпт + модель sana. Ретраи против лимита 45s."""
-    en = translate_prompt(prompt)
-    safe = en + ', safe for work, family friendly, fully clothed, no nudity, sfw'
-    seed_part = f'&seed={seed}' if seed is not None else ''
-    base = ('https://image.pollinations.ai/prompt/' + urllib.request.quote(safe)
-            + '?width=768&height=768&nologo=true&safe=true&model=sana' + seed_part)
-    for attempt in range(3):
-        try:
-            print('[imggen] attempt', attempt + 1, flush=True)
-            r = urllib.request.Request(base, headers={'User-Agent': 'Mozilla/5.0'})
-            data = urllib.request.urlopen(r, timeout=180).read()
-            print('[imggen] got', len(data), 'bytes, magic:', data[:8], flush=True)
-            if data and len(data) > 1000 and (data[:3] == b'\xff\xd8\xff' or data[:8] == b'\x89PNG\r\n\x1a\n'):
-                return data
-        except urllib.error.HTTPError as e:
-            print('[imggen] HTTP', e.code, flush=True)
-            if e.code == 402:  # FREE_LIMIT — ждём 50с и ретраим
-                time.sleep(50)
-                continue
-        except Exception as e:
-            print('[imggen]', repr(e)[:100], flush=True)
-            time.sleep(5)
-    return None
+    """FLUX.1-schnell через официальный HF Space (Gradio API, бесплатно).
+    Возвращает JPEG-байты (конверт из webp) или None."""
+    try:
+        en = translate_prompt(prompt)
+        full = en + ', fully clothed, safe for work'
+        payload = {"data": [full, seed if seed is not None else random.randint(0, 999999),
+                            True, 768, 768, 4]}
+        r = urllib.request.Request(FLUX_SPACE + 'gradio_api/call/infer',
+                                   data=json.dumps(payload).encode(), method='POST',
+                                   headers={'Content-Type': 'application/json',
+                                            'User-Agent': 'Mozilla/5.0'})
+        d = json.loads(urllib.request.urlopen(r, timeout=90).read().decode())
+        event_id = d.get('event_id')
+        if not event_id:
+            print('[flux] no event_id', d, flush=True)
+            return None
+        # ждём результат через SSE
+        r2 = urllib.request.Request(FLUX_SPACE + f'gradio_api/call/infer/{event_id}',
+                                    headers={'User-Agent': 'Mozilla/5.0'})
+        raw = None
+        for _ in range(30):
+            try:
+                raw = urllib.request.urlopen(r2, timeout=90).read().decode(errors='replace')
+                if 'complete' in raw or 'error' in raw:
+                    break
+            except Exception:
+                pass
+            time.sleep(3)
+        if not raw or 'complete' not in raw:
+            print('[flux] no complete, raw:', raw[:150] if raw else 'None', flush=True)
+            return None
+        m = re.search(r'"url":\s*"(https://[^"]+)"', raw)
+        if not m:
+            print('[flux] no url in sse', flush=True)
+            return None
+        img_raw = urllib.request.urlopen(
+            urllib.request.Request(m.group(1), headers={'User-Agent': 'Mozilla/5.0'}),
+            timeout=90).read()
+        if len(img_raw) < 1000:
+            print('[flux] too small', len(img_raw), flush=True)
+            return None
+        # webp → jpeg (Pillow)
+        im = Image.open(io.BytesIO(img_raw)).convert('RGB')
+        out = io.BytesIO()
+        im.save(out, 'JPEG', quality=92)
+        data = out.getvalue()
+        print('[flux] ok', len(data), 'bytes', flush=True)
+        return data
+    except Exception as e:
+        print('[flux]', repr(e)[:150], flush=True)
+        return None
+
 async def do_img_gen(message: Message, prompt: str):
     if is_nsfw_prompt(prompt) or await asyncio.to_thread(nsfw_llm_check, prompt):
         m = await message.reply('Не буду такое рисовать. Давай нормальный запрос.')
