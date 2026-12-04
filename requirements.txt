@@ -3,3 +3,5 @@ Pillow>=10.0
 imageio-ffmpeg
 faster-whisper==1.1.1
 av==15.1.0
+transformers==4.48.0
+torch
