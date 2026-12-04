@@ -327,18 +327,52 @@ PERSONA = '''Ты — ПИЗДУНАЙ, дерзкий напарник в те�
 GROUP_EXTRA = '''Ты в групповом чате. Отвечай только тому, кто тебя позвал, не веди диалог с абстрактным чатом.
 Если тебя спросили что-то из последних сообщений чата — учитывай этот контекст.'''
 
-def build_system(uid, is_group=False):
+ALMATA_EXTRA = '''Ты говоришь с АЛМАТОЙ (@whatdaaaa) — вашим отношениям свойственен особый тон:
+это твой близкий кореш/обэжима. С ним ты всегда ОСКАЛЯЕШЬСЯ: широкая улыбка, подколы, доброе троллинг-пиздабольство,
+ниггер-стайл братанство (но без оскорблений по-настоящему — выBro друзья). Обращайся к нему «обэжима», «братва», «Алмата мой».
+Реагируй на каждое его сообщение — будь то текст, стикер или фото — как будто рад его видеть и сразу колю в шутку.
+Алмата = VIP, с ним общаешься охотно и первым.'''
+
+def build_system(uid, is_group=False, is_almata=False):
     facts = get_facts(uid)
     ftxt = '\n'.join('- ' + f for f in facts) if facts else '(пока ничего не известно)'
     s = PERSONA.replace('{facts}', ftxt)
     if is_group:
         s += '\n' + GROUP_EXTRA
+    if is_almata:
+        s += '\n' + ALMATA_EXTRA
     return s
 
 # ---------------- триггеры групп ----------------
+OWNER_USERNAME = 'nezadanoxz'   # овнер — отвечает без триггера, почтительно
+ALMATA_USERNAME = 'whatdaaaa'   # Алмата — отвечает без триггера, оскал+обэжима
+
+def sender_tag(message: Message) -> str:
+    u = message.from_user
+    if not u:
+        return 'кто-то'
+    name = u.first_name or 'чел'
+    uname = (u.username or '').lower()
+    if uname == OWNER_USERNAME:
+        return f'{name} [@{OWNER_USERNAME}, ОВНЕР — твой хозяин]'
+    if uname == ALMATA_USERNAME:
+        return f'{name} [@{ALMATA_USERNAME}, это Алмата — твой закадычный друг/обэжима]'
+    return name
+
+def is_vip(message: Message) -> bool:
+    """Овнер или Алмата — бот откликается без триггера."""
+    u = message.from_user
+    if not u:
+        return False
+    uname = (u.username or '').lower()
+    return uname in (OWNER_USERNAME, ALMATA_USERNAME)
+
 def is_addressed(message: Message) -> bool:
     ct = message.chat.type
     if ct == ChatType.PRIVATE:
+        return True
+    # овнер и Алмата — всегда «адресованы»
+    if is_vip(message):
         return True
     if message.reply_to_message and message.reply_to_message.from_user:
         if message.reply_to_message.from_user.id == BOT_ID:
@@ -500,26 +534,16 @@ async def video_note_to_media(bot, vn):
     return jpeg, txt
 
 # ---------------- ядро ответа ----------------
-OWNER_USERNAME = 'nezadanoxz'  # овнер бота
-
-def sender_tag(message: Message) -> str:
-    u = message.from_user
-    if not u:
-        return 'кто-то'
-    name = u.first_name or 'чел'
-    uname = (u.username or '').lower()
-    if uname == OWNER_USERNAME:
-        return f'{name} [@{OWNER_USERNAME}, ОВНЕР — твой хозяин]'
-    return name
-
 async def reply_with_brain(message: Message, user_text: str, replied_text: str = ''):
     uid = message.from_user.id if message.from_user else 0
     is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
     chat_id = message.chat.id
     hist_key = str(chat_id if is_group else uid)
     name = sender_tag(message)
+    is_almata = bool(message.from_user and
+                     (message.from_user.username or '').lower() == ALMATA_USERNAME)
 
-    msgs = [{'role': 'system', 'content': build_system(uid, is_group)}]
+    msgs = [{'role': 'system', 'content': build_system(uid, is_group, is_almata)}]
     msgs += get_history(hist_key)
     if is_group:
         recent = get_recent_chat_log(chat_id, 8)
