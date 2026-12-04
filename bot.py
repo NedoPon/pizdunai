@@ -658,6 +658,27 @@ def is_nsfw_prompt(prompt: str) -> bool:
     t = (prompt or '').lower()
     return any(w in t for w in NSFW_WORDS)
 
+NSFW_LLM_PROMPT = ('Ты фильтр контента для генератора картинок. Оцени запрос юзера: может ли по нему '
+    'сгенерироваться изображение с обнажённым телом, эротикой, интимом, сексуализированным образом '
+    '(включая "девушка без одежды", "раздетая", "без белья", "только в трусах", намёки на наготу '
+    'или провокационную позу)? Ответ СТРОГО JSON: {"nsfw": true|false}')
+
+def nsfw_llm_check(prompt):
+    """LLM-второй рубеж: True если NSFW."""
+    try:
+        raw = chat([
+            {'role': 'system', 'content': 'Ты возвращаешь только JSON.'},
+            {'role': 'user', 'content': NSFW_LLM_PROMPT + '\n\nЗАПРОС: ' + prompt[:300]},
+        ], temperature=0.0, max_tokens=200, retries=1)
+        m = re.search(r'\{.*\}', raw, re.S)
+        if m:
+            return bool(json.loads(m.group(0)).get('nsfw', False))
+    except Exception as e:
+        print('[nsfw llm]', e, flush=True)
+    return False
+
+
+
 def generate_image(prompt: str):
     """Pollinations image → JPEG bytes. Safe-промпт против NSFW. Ретраи против лимита 45s."""
     safe = prompt + ', safe for work, family friendly, fully clothed, no nudity, sfw'
@@ -682,7 +703,7 @@ def generate_image(prompt: str):
     return None
 
 async def do_img_gen(message: Message, prompt: str):
-    if is_nsfw_prompt(prompt):
+    if is_nsfw_prompt(prompt) or await asyncio.to_thread(nsfw_llm_check, prompt):
         m = await message.reply('Не буду такое рисовать. Давай нормальный запрос.')
         remember_bot_message(message.chat.id, m.message_id)
         return
