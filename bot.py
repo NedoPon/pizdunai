@@ -536,7 +536,40 @@ async def video_note_to_media(bot, vn):
     return jpeg, txt
 
 # ---------------- ядро ответа ----------------
-async def reply_with_brain(message: Message, user_text: str, replied_text: str = ''):
+THINK_SYSTEM = '''Ты — внутреннее мышление ассистента. Тебе дали вопрос/задачу от юзера и видение ситуации (описание фото/скрина если есть).
+Проанализируй СТРОГО и без воды:
+1) Что реально изображено/спрошено (если приложено описание фото — ПЕРЕПРОВЕРЬ его глазами описания, не верь слепо).
+2) Реши задачу / найди ответ / посчитай.
+3) Заметь нюансы, которые дилетант пропустит.
+Верни КОРОТКО (до 150 слов) саму суть решения: что видно, что верно, какой ответ. Без стиля, без мата, без обращений — только факты и решение.'''
+
+def think(user_text: str, vision_context: str = '') -> str:
+    """Тихий reasoning-проход перед ответом. Возвращает суть решения."""
+    content = user_text
+    if vision_context:
+        content = f'{user_text}\n\nВИДЕНИЕ (описание фото/скрина): {vision_context}'
+    try:
+        out = chat([
+            {'role': 'system', 'content': THINK_SYSTEM},
+            {'role': 'user', 'content': content},
+        ], temperature=0.3, max_tokens=800, retries=1)
+        return (out or '').strip()
+    except Exception as e:
+        print('[think]', e, flush=True)
+        return ''
+
+def looks_like_task(text: str) -> bool:
+    """Похоже на задачу/вопрос требующий решения (не болтовня)."""
+    t = (text or '').lower()
+    if len(t) < 25:
+        return False
+    patterns = (r'сколько|посчитай|реши|вычисли|задача|найди|чему равно|сложи|умнож|процент',
+                r'кто.{0,20}на (фото|картинке|скрине)|что.{0,20}на (фото|картинке|скрине)|сколько.{0,20}(видно|показано)',
+                r'напиши код|код|функци|скрипт|программ|ошибк|баг|почему не работает',
+                r'\d\s*[\+\-\*/=]\s*\d|квадрат|уравнен|логарифм|синус|косинус')
+    return any(re.search(p, t) for p in patterns)
+
+async def reply_with_brain(message: Message, user_text: str, replied_text: str = '', vision_context: str = ''):
     uid = message.from_user.id if message.from_user else 0
     is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
     chat_id = message.chat.id
@@ -544,6 +577,19 @@ async def reply_with_brain(message: Message, user_text: str, replied_text: str =
     name = sender_tag(message)
     is_almata = bool(message.from_user and
                      (message.from_user.username or '').lower() == ALMATA_USERNAME)
+
+    # разум: если похоже на задачу — тихий reasoning-проход
+    thought = ''
+    if looks_like_task(user_text) or vision_context:
+        await message.chat.do('typing')
+        loop0 = asyncio.get_event_loop()
+        try:
+            thought = await asyncio.wait_for(loop0.run_in_executor(
+                None, think, user_text, vision_context), timeout=60)
+        except Exception as e:
+            print('[think timeout]', e, flush=True)
+        if thought:
+            print('[think]', thought[:150].replace('\n', ' '), flush=True)
 
     msgs = [{'role': 'system', 'content': build_system(uid, is_group, is_almata)}]
     msgs += get_history(hist_key)
@@ -555,6 +601,10 @@ async def reply_with_brain(message: Message, user_text: str, replied_text: str =
     if replied_text:
         user_text = f'{user_text}\n(в ответ на сообщение: «{replied_text[:300]}»)'
     msgs.append({'role': 'user', 'content': f'[{name}]: {user_text}'})
+    if thought:
+        msgs.append({'role': 'system', 'content': f'Твоё внутреннее мышление по этому вопросу (ИСПОЛЬЗУЙ, оно верное): {thought}'})
+    if vision_context:
+        msgs.append({'role': 'system', 'content': f'Видение картинки/скрина: {vision_context}'})
 
     loop = asyncio.get_event_loop()
     await message.chat.do('typing')
@@ -654,17 +704,10 @@ async def on_photo(message: Message):
     if not desc:
         await message.reply('Картинка не срослась.')
         return
-    add_history(hist_key, 'user', f'[{name}] [фото]: {desc}')
-    msgs = [{'role': 'system', 'content': build_system(uid, is_group)}]
-    msgs += get_history(hist_key)
-    msgs.append({'role': 'user', 'content': f'[{name}] прислал фото. Подробный разбор: {desc}. Откомментируй с учётом того, ЧТО на фото.'})
-    try:
-        reply = await asyncio.wait_for(loop.run_in_executor(None, chat, msgs), timeout=110)
-    except Exception:
-        reply = desc
-    reply = (reply or desc).strip()
-    add_history(hist_key, 'assistant', reply)
-    await message.reply(reply[:4000])
+    cap = message.caption or ''
+    await reply_with_brain(message,
+        cap if cap else '[кинул фото без подписи — откомментируй по разбору]',
+        vision_context=desc)
 
 @dp.message(F.sticker)
 async def on_sticker(message: Message):
@@ -687,8 +730,8 @@ async def on_sticker(message: Message):
             'цвета, одежда, предмет в руках), 2) что он делает, 3) какая эмоция/вайб. 2-3 предложения, живым языком.')
         if desc:
             await reply_with_brain(message,
-                f'[{name} ответил стикером. Внимательный разбор: {desc} (эмодзи: {emo})]. '
-                f'Откомментируй с учётом того, ЧТО реально нарисовано.')
+                f'[{name} ответил стикером (эмодзи: {emo}). Разбери и откомментируй.]',
+                vision_context=desc)
             return
     await reply_with_brain(message, f'[{name} ответил стикером: {emo}]')
 
