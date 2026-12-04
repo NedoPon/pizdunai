@@ -932,11 +932,7 @@ async def do_delete(message: Message):
         _last_bot_messages[chat_id] = []
 
     if deleted:
-        try:
-            m = await message.reply(f'Убрал {deleted} своих сообщений.')
-            remember_bot_message(chat_id, m.message_id)
-        except Exception:
-            pass
+        pass  # тихо удалили, без отчёта
     else:
         try:
             m = await message.reply('Нечего удалять (сообщение старше 48ч ТГ не даёт удалить, или я не находил).')
