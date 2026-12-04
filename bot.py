@@ -746,6 +746,37 @@ def _hf_headers():
         h['Authorization'] = 'Bearer ' + HF_TOKEN
     return h
 
+
+POLLI_BASE = 'https://image.pollinations.ai/prompt/'
+
+def generate_image_pollinations(prompt: str, seed=None):
+    """Фоллбек: Pollinations sana (не идеальный фильтр, но Falconsai ловит)."""
+    try:
+        en = translate_prompt(prompt)
+        safe = en + ', safe for work, family friendly, fully clothed, no nudity, sfw'
+        seed_part = f'&seed={seed}' if seed is not None else ''
+        url = (POLLI_BASE + urllib.request.quote(safe)
+               + '?width=768&height=768&nologo=true&safe=true&model=sana' + seed_part)
+        for attempt in range(2):
+            try:
+                r = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+                data = urllib.request.urlopen(r, timeout=180).read()
+                if data and len(data) > 1000 and (data[:3] == b'\xff\xd8\xff' or data[:8] == b'\x89PNG\r\n\x1a\n'):
+                    print('[polligen] ok', len(data), flush=True)
+                    return data
+            except urllib.error.HTTPError as e:
+                print('[polligen] HTTP', e.code, flush=True)
+                if e.code == 402:
+                    time.sleep(40)
+                    continue
+            except Exception as e:
+                print('[polligen]', repr(e)[:100], flush=True)
+                time.sleep(5)
+    except Exception as e:
+        print('[polligen]', repr(e)[:100], flush=True)
+    return None
+
+
 def generate_image(prompt: str, seed=None):
     """FLUX.1-schnell через официальный HF Space (Gradio API, бесплатно).
     Возвращает JPEG-байты (конверт из webp) или None."""
@@ -811,7 +842,9 @@ async def do_img_gen(message: Message, prompt: str):
     data = None
     for gen_try in range(4):
         seed = random.randint(1, 999999)
-        data = await loop.run_in_executor(None, generate_image, prompt, seed)
+        # чередуем операторов: FLUX (квота ZeroGPU) → Pollinations (вечный запасной)
+        gen_fn = generate_image if gen_try % 2 == 0 else generate_image_pollinations
+        data = await loop.run_in_executor(None, gen_fn, prompt, seed)
         if not data:
             continue
         # пост-фильтр: смотрим что нарисовали
