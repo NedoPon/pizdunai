@@ -679,9 +679,31 @@ def nsfw_llm_check(prompt):
 
 
 
+
+TRANSLATE_PROMPT = ('Переведи этот запрос на картинку на АНГЛИЙСКИЙ язык для генератора изображений. '
+    'Оставь только описание сцены: кто/что, внешность, одежда, действие, фон, стиль. '
+    'Убери обращение к художнику и лишние слова. Ответ — ТОЛЬКО перевод, без пояснений.')
+
+def translate_prompt(prompt: str) -> str:
+    """Русский промпт → английский (Flux понимает только англ)."""
+    try:
+        out = chat([
+            {'role': 'system', 'content': 'Ты переводчик. Возвращаешь только перевод.'},
+            {'role': 'user', 'content': TRANSLATE_PROMPT + '\n\nЗАПРОС: ' + prompt[:400]},
+        ], temperature=0.2, max_tokens=300, retries=1)
+        out = (out or '').strip()
+        if out and len(out) > 3:
+            print('[translate]', out[:120], flush=True)
+            return out
+    except Exception as e:
+        print('[translate]', e, flush=True)
+    return prompt  # фоллбек: оригинал
+
+
 def generate_image(prompt: str):
     """Pollinations image → JPEG bytes. Safe-промпт против NSFW. Ретраи против лимита 45s."""
-    safe = prompt + ', safe for work, family friendly, fully clothed, no nudity, sfw'
+    en = translate_prompt(prompt)
+    safe = en + ', safe for work, family friendly, fully clothed, no nudity, sfw'
     base = ('https://image.pollinations.ai/prompt/' + urllib.request.quote(safe)
             + '?width=768&height=768&nologo=true&safe=true')
     for attempt in range(3):
