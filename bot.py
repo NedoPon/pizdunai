@@ -618,8 +618,7 @@ async def reply_with_brain(message: Message, user_text: str, replied_text: str =
     add_history(hist_key, 'assistant', reply)
     asyncio.get_event_loop().create_task(asyncio.to_thread(extract_facts, uid, user_text))
     try:
-        m = await message.reply(reply[:4000])
-        remember_bot_message(chat_id, m.message_id)
+        m = await safe_reply_text(message, reply)
     except Exception as e:
         print('[reply]', repr(e)[:120], flush=True)
 
@@ -1073,13 +1072,19 @@ async def do_say(message: Message, text: str):
             with open(voice_mp3, 'rb') as f:
                 voice_data = f.read()
             if len(voice_data) > 1000:
-                m = await message.reply_voice(BufferedInputFile(voice_data, filename='voice.ogg'))
-                remember_bot_message(message.chat.id, m.message_id)
-            else:
-                m = await message.reply('Кружки в этой группе запрещены настройками, а голосовое не собралось.')
-                remember_bot_message(message.chat.id, m.message_id)
+                try:
+                    m = await message.reply_voice(BufferedInputFile(voice_data, filename='voice.ogg'))
+                    remember_bot_message(message.chat.id, m.message_id)
+                    return
+                except Exception as e2:
+                    print('[circle] voice fail too:', repr(e2)[:120], flush=True)
+            # и кружки и голосовые запрещены в этой группе → текст
+            m = await message.reply(f'🎙 {text[:400]}')
+            remember_bot_message(message.chat.id, m.message_id)
         except Exception as e2:
-            print('[circle] voice fallback also fail:', repr(e2)[:120], flush=True)
+            print('[circle] fallback fail:', repr(e2)[:120], flush=True)
+            m = await message.reply(f'🎙 {text[:400]}')
+            remember_bot_message(message.chat.id, m.message_id)
 
 
 def extract_replied_text(message: Message) -> str:
@@ -1154,6 +1159,21 @@ async def do_delete(message: Message):
             remember_bot_message(chat_id, m.message_id)
         except Exception:
             pass
+
+
+import html as _html
+
+def safe_reply_text(message: Message, text: str):
+    """reply с экранированием HTML-спецсимволов (ParseMode.HTML режет сырые <tags>)."""
+    safe = _html.escape(text)
+    try:
+        m = await message.reply(safe[:4000])
+        remember_bot_message(message.chat.id, m.message_id)
+        return m
+    except Exception as e:
+        print('[reply]', repr(e)[:120], flush=True)
+        return None
+
 
 # ---------------- handlers ----------------
 dp = Dispatcher()
