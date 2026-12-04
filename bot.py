@@ -8,7 +8,7 @@
 Persistence: SQLite-база дампится в GitHub Gist (PERSIST_GIST_ID) при изменениях
   и восстанавливается при старте — выживает рестарты runner'а каждые 6ч.
 """
-import asyncio, base64, io, json, os, re, sqlite3, subprocess, sys, time
+import asyncio, base64, io, json, os, random, re, sqlite3, subprocess, sys, time
 import urllib.request
 
 from aiogram import Bot, Dispatcher, F
@@ -727,8 +727,8 @@ def image_nsfw_check(jpeg_bytes) -> bool:
         result = pipe(tmp)
         # labels: normal / porn / hentai / neexual / drawings
         scores = {r['label']: r['score'] for r in result}
-        top = max(scores, key=scores.get)
-        nsfw = top in ('porn', 'neexual', 'hentai') and scores[top] > 0.5
+        nsfw_score = scores.get('nsfw', 0) + scores.get('porn', 0) + scores.get('hentai', 0) + scores.get('neexual', 0)
+        nsfw = nsfw_score > 0.35
         print('[nsfw-local]', {k: round(v, 2) for k, v in scores.items()}, '->', 'NSFW' if nsfw else 'clean', flush=True)
         return nsfw
     except Exception as e:
@@ -736,12 +736,13 @@ def image_nsfw_check(jpeg_bytes) -> bool:
         return False  # при сбое не блокируем
 
 
-def generate_image(prompt: str):
-    """Pollinations image → JPEG bytes. Safe-промпт против NSFW. Ретраи против лимита 45s."""
+def generate_image(prompt: str, seed=None):
+    """Pollinations image → JPEG bytes. Safe-промпт + модель sana. Ретраи против лимита 45s."""
     en = translate_prompt(prompt)
     safe = en + ', safe for work, family friendly, fully clothed, no nudity, sfw'
+    seed_part = f'&seed={seed}' if seed is not None else ''
     base = ('https://image.pollinations.ai/prompt/' + urllib.request.quote(safe)
-            + '?width=768&height=768&nologo=true&safe=true')
+            + '?width=768&height=768&nologo=true&safe=true&model=sana' + seed_part)
     for attempt in range(3):
         try:
             print('[imggen] attempt', attempt + 1, flush=True)
@@ -759,37 +760,6 @@ def generate_image(prompt: str):
             print('[imggen]', repr(e)[:100], flush=True)
             time.sleep(5)
     return None
-
-async def do_img_gen(message: Message, prompt: str):
-    if is_nsfw_prompt(prompt) or await asyncio.to_thread(nsfw_llm_check, prompt):
-        m = await message.reply('Не буду такое рисовать. Давай нормальный запрос.')
-        remember_bot_message(message.chat.id, m.message_id)
-        return
-    m = await message.reply('Рисую, секундам 40-90... 🎨')
-    remember_bot_message(message.chat.id, m.message_id)
-    await message.chat.do('upload_photo')
-    loop = asyncio.get_event_loop()
-
-    data = None
-    for gen_try in range(3):
-        data = await loop.run_in_executor(None, generate_image, prompt)
-        if not data:
-            continue
-        # пост-фильтр: смотрим что нарисовали
-        if await loop.run_in_executor(None, image_nsfw_check, data):
-            print('[imggen] NSFW detected, regen', gen_try + 1, flush=True)
-            data = None
-            continue
-        break
-
-    if not data:
-        m = await message.reply('Картинка не родилась — сервис генерации зажат лимитами. Кинь запрос через минуту-две.')
-        remember_bot_message(message.chat.id, m.message_id)
-        return
-    m = await message.reply_photo(BufferedInputFile(data, filename='gen.jpg'), caption=f'🎨 «{prompt[:150]}»')
-    remember_bot_message(message.chat.id, m.message_id)
-
-# ---------------- поиск музыки (iTunes API, фри) ----------------
 def is_music_request(text: str):
     """'найди музыку X' / 'найди X песню' / 'найди песни автора' / 'скинь трек X' → запрос или None."""
     t = strip_trigger(text)
