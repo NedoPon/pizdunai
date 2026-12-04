@@ -617,7 +617,11 @@ async def reply_with_brain(message: Message, user_text: str, replied_text: str =
     add_history(hist_key, 'user', f'[{name}]: {user_text}')
     add_history(hist_key, 'assistant', reply)
     asyncio.get_event_loop().create_task(asyncio.to_thread(extract_facts, uid, user_text))
-    await message.reply(reply[:4000])
+    try:
+        m = await message.reply(reply[:4000])
+        remember_bot_message(chat_id, m.message_id)
+    except Exception as e:
+        print('[reply]', repr(e)[:120], flush=True)
 
 # ---------------- генерация картинок (Pollinations, фри) ----------------
 TRIGGER_RE = re.compile(r'^(?:пиздунай_бот|пиздунай|пиздун|@pizdunai_bot)[,:!\s]*(.*)$', re.S)
@@ -638,6 +642,17 @@ def is_img_gen_request(text: str):
         if m and m.group(1).strip():
             return m.group(1).strip()
     return None
+
+
+NSFW_WORDS = ('порно', 'porn', 'секс', 'sex', 'голая', 'голые', 'nude', 'nudes', 'naked',
+              'обнаж', 'эрот', 'erot', 'xxx', '18+', 'hentai', 'хентай', 'мастурб', 'мастурб',
+              'мужской член', 'член', 'пенис', 'vagina', 'вагина', 'писька', 'сисек', 'сиськ',
+              'boobs', 'tits', 'anal', 'анал', 'минет', 'blowjob', 'cum', 'сперм', 'lesbian',
+              'лесбиян', 'porhub', 'pornhub', 'nsfw')
+
+def is_nsfw_prompt(prompt: str) -> bool:
+    t = (prompt or '').lower()
+    return any(w in t for w in NSFW_WORDS)
 
 def generate_image(prompt: str):
     """Pollinations image → JPEG bytes. Safe-промпт против NSFW. Ретраи против лимита 45s."""
@@ -663,6 +678,10 @@ def generate_image(prompt: str):
     return None
 
 async def do_img_gen(message: Message, prompt: str):
+    if is_nsfw_prompt(prompt):
+        m = await message.reply('Не буду такое рисовать. Давай нормальный запрос.')
+        remember_bot_message(message.chat.id, m.message_id)
+        return
     await message.reply('Рисую, секундам 40-90... 🎨')
     await message.chat.do('upload_photo')
     loop = asyncio.get_event_loop()
