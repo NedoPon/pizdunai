@@ -620,10 +620,18 @@ async def reply_with_brain(message: Message, user_text: str, replied_text: str =
     await message.reply(reply[:4000])
 
 # ---------------- генерация картинок (Pollinations, фри) ----------------
-def is_img_gen_request(text: str):
-    """'нарисуй ...' / 'сгенерируй картинку ...' → промпт или None."""
+TRIGGER_RE = re.compile(r'^(?:пиздунай_бот|пиздунай|пиздун|@pizdunai_bot)[,:!\s]*(.*)$', re.S)
+
+def strip_trigger(text: str) -> str:
+    """Срезаем ведущий триггер ('пиздун нарисуй X' → 'нарисуй X')."""
     t = (text or '').strip().lower()
-    for pat in (r'^(?:нарисуй|сгенерируй|сгенерь|сделай)\s+(?:мне\s+)?(?:картинку|фото|пикчу|изображение)?\s*(.+)',
+    m = TRIGGER_RE.match(t)
+    return m.group(1).strip() if m else t
+
+def is_img_gen_request(text: str):
+    """'нарисуй ...' / 'сгенерируй ...' (в т.ч. после триггера) → промпт или None."""
+    t = strip_trigger(text)
+    for pat in (r'^(?:нарисуй|сгенерируй|сгенерь|сделай)\s+(?:мне\s+)?(?:картинку|фото|пикчу|изображение|рисунок)?\s*[:,\s]*(.+)',
                 r'^(?:картинка|рисунок)\s+(?:на тему\s+)?(.+)$'):
         m = re.match(pat, t)
         if m and m.group(1).strip():
@@ -631,18 +639,20 @@ def is_img_gen_request(text: str):
     return None
 
 def generate_image(prompt: str):
-    """Pollinations image → JPEG bytes или None."""
-    try:
-        url = ('https://image.pollinations.ai/prompt/'
-               + urllib.request.quote(prompt) + '?width=768&height=768&nologo=true')
-        r = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        data = urllib.request.urlopen(r, timeout=180).read()
-        if data and data[:4] == b'\xff\xd8\xff\xe1' or data[:3] == b'\xff\xd8\xff':
-            return data
-        return None
-    except Exception as e:
-        print('[imggen]', e, flush=True)
-        return None
+    """Pollinations image → JPEG bytes или None (2 модели на выбор)."""
+    for attempt_url in [
+        'https://image.pollinations.ai/prompt/' + urllib.request.quote(prompt) + '?width=768&height=768&nologo=true',
+        'https://image.pollinations.ai/prompt/' + urllib.request.quote(prompt) + '?width=768&height=768&nologo=true&model=flux',
+    ]:
+        try:
+            r = urllib.request.Request(attempt_url, headers={'User-Agent': 'Mozilla/5.0'})
+            data = urllib.request.urlopen(r, timeout=180).read()
+            if data and len(data) > 1000 and (data[:3] == b'\xff\xd8\xff' or data[:8] == b'\x89PNG\r\n\x1a\n'):
+                return data
+            print('[imggen] bad content:', len(data), data[:8], flush=True)
+        except Exception as e:
+            print('[imggen]', e, flush=True)
+    return None
 
 async def do_img_gen(message: Message, prompt: str):
     uid = message.from_user.id if message.from_user else 0
@@ -656,6 +666,94 @@ async def do_img_gen(message: Message, prompt: str):
     photo = io.BytesIO(data)
     photo.name = 'gen.jpg'
     await message.reply_photo(photo, caption=f'🎨 «{prompt[:150]}»')
+
+# ---------------- поиск музыки (iTunes API, фри) ----------------
+def is_music_request(text: str):
+    """'найди музыку/трек/песню X' / 'скинь трек X' → запрос или None."""
+    t = strip_trigger(text)
+    m = re.match(r'^(?:найди|скинь|включи|поставь|ищи|где)\s+(?:мне\s+)?(?:музыку|музыка|трек|песню|песню|сингл|ремикс)\s*(.+)$', t)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    return None
+
+def search_music(query: str):
+    """iTunes (country=us) + Deezer fallback → треки (название, артист, превью, обложка)."""
+    results = []
+    try:
+        url = ('https://itunes.apple.com/search?term='
+               + urllib.request.quote(query) + '&media=music&limit=5&country=us')
+        r = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        d = json.loads(urllib.request.urlopen(r, timeout=30).read().decode())
+        for it in d.get('results', []):
+            results.append({
+                'track': it.get('trackName', '?'),
+                'artist': it.get('artistName', '?'),
+                'album': it.get('collectionName', ''),
+                'preview': it.get('previewUrl', ''),
+                'art': it.get('artworkUrl100', '').replace('100x100', '300x300'),
+                'year': (it.get('releaseDate', '') or '')[:4],
+                'genre': it.get('primaryGenreName', ''),
+            })
+    except Exception as e:
+        print('[music itunes]', e, flush=True)
+    if results:
+        return results
+    # fallback Deezer
+    try:
+        url = 'https://api.deezer.com/search?q=' + urllib.request.quote(query) + '&limit=5'
+        r = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        d = json.loads(urllib.request.urlopen(r, timeout=30).read().decode())
+        for it in d.get('data', []):
+            results.append({
+                'track': it.get('title', '?'),
+                'artist': it.get('artist', {}).get('name', '?'),
+                'album': it.get('album', {}).get('title', ''),
+                'preview': it.get('preview', ''),
+                'art': (it.get('album', {}).get('cover_medium') or ''),
+                'year': '',
+                'genre': '',
+            })
+    except Exception as e:
+        print('[music deezer]', e, flush=True)
+    return results
+
+async def do_music_search(message: Message, query: str):
+    uid = message.from_user.id if message.from_user else 0
+    name = sender_tag(message)
+    await message.chat.do('typing')
+    loop = asyncio.get_event_loop()
+    tracks = await loop.run_in_executor(None, search_music, query)
+    if not tracks:
+        await message.reply('Ничего не нашёл, попробуй по-другому назвать.')
+        return
+    lines = []
+    for t in tracks[:5]:
+        yr = f' ({t["year"]})' if t['year'] else ''
+        lines.append(f'🎵 {t["artist"]} — {t["track"]}{yr}')
+    text = f'Нашёл по «{query}»:\n' + '\n'.join(lines)
+    # пробуем скинуть превью первого трека как аудио + обложку
+    t0 = tracks[0]
+    if t0.get('preview'):
+        try:
+            audio_data = urllib.request.urlopen(t0['preview'], timeout=60).read()
+            af = io.BytesIO(audio_data)
+            af.name = (t0['artist'][:20] + ' - ' + t0['track'][:30] + '.mp3').replace(' ', '_')
+            await message.reply_audio(af,
+                title=t0['track'][:60], performer=t0['artist'][:60],
+                caption=text[:800])
+            return
+        except Exception as e:
+            print('[music audio]', e, flush=True)
+    if t0.get('art'):
+        try:
+            art = urllib.request.urlopen(t0['art'], timeout=30).read()
+            pf = io.BytesIO(art)
+            pf.name = 'cover.jpg'
+            await message.reply_photo(pf, caption=text[:900])
+            return
+        except Exception as e:
+            print('[music art]', e, flush=True)
+    await message.reply(text[:4000])
 
 def extract_replied_text(message: Message) -> str:
     r = message.reply_to_message
@@ -823,20 +921,26 @@ async def on_text(message: Message):
             roster = await build_full_roster(message)
             await message.reply(roster)
             return
-        # генерация картинок: в группе только по триггеру, в личке всегда
+        # генерация картинок и музыка: в группе только по триггеру
         prompt = is_img_gen_request(text)
-        if prompt:
-            if is_addressed(message) or not is_group:
-                await do_img_gen(message, prompt)
-                return
+        if prompt and is_addressed(message):
+            await do_img_gen(message, prompt)
+            return
+        mq = is_music_request(text)
+        if mq and is_addressed(message):
+            await do_music_search(message, mq)
+            return
         if not is_addressed(message):
             return
-
-    # личка: генерация тоже работает
-    if not is_group:
+    else:
+        # личка: генерация и музыка без триггеров
         prompt = is_img_gen_request(text)
         if prompt:
             await do_img_gen(message, prompt)
+            return
+        mq = is_music_request(text)
+        if mq:
+            await do_music_search(message, mq)
             return
 
     await reply_with_brain(message, text, replied_text=extract_replied_text(message))
