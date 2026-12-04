@@ -640,8 +640,10 @@ def is_img_gen_request(text: str):
     return None
 
 def generate_image(prompt: str):
-    """Pollinations image → JPEG bytes. Ретраи против рейт-лимита 1 img/45s."""
-    base = 'https://image.pollinations.ai/prompt/' + urllib.request.quote(prompt) + '?width=768&height=768&nologo=true'
+    """Pollinations image → JPEG bytes. Safe-промпт против NSFW. Ретраи против лимита 45s."""
+    safe = prompt + ', safe for work, family friendly, fully clothed, no nudity, sfw'
+    base = ('https://image.pollinations.ai/prompt/' + urllib.request.quote(safe)
+            + '?width=768&height=768&nologo=true&safe=true')
     for attempt in range(3):
         try:
             print('[imggen] attempt', attempt + 1, flush=True)
@@ -670,7 +672,8 @@ async def do_img_gen(message: Message, prompt: str):
         return
     photo = io.BytesIO(data)
     photo.name = 'gen.jpg'
-    await message.reply_photo(BufferedInputFile(photo.getvalue(), filename='gen.jpg'), caption=f'🎨 «{prompt[:150]}»')
+    m = await message.reply_photo(BufferedInputFile(photo.getvalue(), filename='gen.jpg'), caption=f'🎨 «{prompt[:150]}»')
+    remember_bot_message(message.chat.id, m.message_id)
 
 # ---------------- поиск музыки (iTunes API, фри) ----------------
 def is_music_request(text: str):
@@ -768,7 +771,8 @@ async def do_music_search(message: Message, query: str):
         label = f'{t["artist"]} — {t["track"]}'[:64]
         btns.append([InlineKeyboardButton(text=label, callback_data=f'mus:{message.message_id}:{i}')])
     kb = InlineKeyboardMarkup(inline_keyboard=btns)
-    await message.reply(f'🎵 Нашёл по «{query}» — какой скинуть?', reply_markup=kb)
+    m = await message.reply(f'🎵 Нашёл по «{query}» — какой скинуть?', reply_markup=kb)
+    remember_bot_message(message.chat.id, m.message_id)
 
 _music_cache = {}
 
@@ -790,9 +794,10 @@ async def on_music_pick(cb):
                 None, lambda: urllib.request.urlopen(t['preview'], timeout=60).read())
             af = io.BytesIO(audio_data)
             af.name = (t['artist'][:20] + ' - ' + t['track'][:30] + '.mp3').replace(' ', '_')
-            await cb.message.reply_audio(BufferedInputFile(af.getvalue(), filename=af.name), title=t['track'][:60],
+            m = await cb.message.reply_audio(BufferedInputFile(af.getvalue(), filename=af.name), title=t['track'][:60],
                 performer=t['artist'][:60],
                 caption=f'🎵 {t["artist"]} — {t["track"]}' + (f' ({t["year"]})' if t.get("year") else ''))
+            remember_bot_message(cb.message.chat.id, m.message_id)
         elif t.get('art'):
             art = await loop.run_in_executor(
                 None, lambda: urllib.request.urlopen(t['art'], timeout=30).read())
@@ -828,6 +833,43 @@ def extract_replied_text(message: Message) -> str:
     if r.audio:
         return '[аудио]'
     return ''
+
+
+# ---------------- удаление своих сообщений ----------------
+_last_bot_messages = {}  # chat_id -> [message_id, ...]
+
+def remember_bot_message(chat_id, message_id):
+    _last_bot_messages.setdefault(chat_id, []).append(message_id)
+    _last_bot_messages[chat_id] = _last_bot_messages[chat_id][-10:]
+
+def is_delete_request(text: str) -> bool:
+    t = (text or '').strip().lower()
+    t = re.sub(r'^(?:пиздунай_бот|пиздунай|пиздун|@pizdunai_bot)[,:!\s]*(.*)$', r'\1', t).strip()
+    return bool(re.match(r'^(?:удали|сотри|зацепи|завали|убери|delete)\s*(?:сво[юе]|эту|фото|картинку|музыку|трек|аудио|сообщение|соеобщение)?.*$', t))
+
+async def do_delete(message: Message):
+    chat_id = message.chat.id
+    msgs = _last_bot_messages.get(chat_id, [])
+    deleted = 0
+    for mid in reversed(msgs):
+        try:
+            await message.bot.delete_message(chat_id, mid)
+            deleted += 1
+        except Exception:
+            pass
+    _last_bot_messages[chat_id] = []
+    if deleted:
+        try:
+            m = await message.reply(f'Убрал {deleted} своих сообщений.')
+            remember_bot_message(chat_id, m.message_id)
+        except Exception:
+            pass
+    else:
+        try:
+            m = await message.reply('Нечего удалять, я чист.')
+            remember_bot_message(chat_id, m.message_id)
+        except Exception:
+            pass
 
 # ---------------- handlers ----------------
 dp = Dispatcher()
@@ -977,7 +1019,11 @@ async def on_text(message: Message):
         add_chat_log(message.chat.id, name or 'чел', text)
         if is_members_request(text):
             roster = await build_full_roster(message)
-            await message.reply(roster)
+            m = await message.reply(roster)
+            remember_bot_message(message.chat.id, m.message_id)
+            return
+        if is_delete_request(text):
+            await do_delete(message)
             return
         # генерация картинок и музыка: в группе только по триггеру
         prompt = is_img_gen_request(text)
@@ -992,6 +1038,9 @@ async def on_text(message: Message):
             return
     else:
         # личка: генерация и музыка без триггеров
+        if is_delete_request(text):
+            await do_delete(message)
+            return
         prompt = is_img_gen_request(text)
         if prompt:
             await do_img_gen(message, prompt)
