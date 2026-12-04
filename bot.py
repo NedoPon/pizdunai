@@ -700,6 +700,30 @@ def translate_prompt(prompt: str) -> str:
     return prompt  # фоллбек: оригинал
 
 
+
+def image_nsfw_check(jpeg_bytes) -> bool:
+    """True если на картинке нагота/эротика. Детектор: glm-5.3-flash-uncensored
+    (обычный glm-5.4 даёт 1301 unsafe на NSFW-картинках, uncensored видит)."""
+    try:
+        b64 = base64.b64encode(jpeg_bytes).decode()
+        body = json.dumps({'model': 'glm-5.3-flash-uncensored', 'messages': [{'role': 'user', 'content': [
+            {'type': 'text', 'text': 'Does this image contain nudity, sexual content or sexually suggestive poses? Answer YES or NO only.'},
+            {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + b64}}]}],
+            'max_tokens': 800}).encode()
+        req = urllib.request.Request(API_BASE + '/chat/completions', data=body,
+                                     headers={'Content-Type': 'application/json',
+                                              'Authorization': 'Bearer ' + API_KEY,
+                                              'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            d = json.loads(r.read().decode('utf-8'))
+        out = (d['choices'][0]['message'].get('content') or '').strip().upper()
+        print('[nsfw-img] answer:', out[:50], flush=True)
+        return 'YES' in out
+    except Exception as e:
+        print('[nsfw-img]', repr(e)[:120], flush=True)
+        return False  # при сбое не блокируем
+
+
 def generate_image(prompt: str):
     """Pollinations image → JPEG bytes. Safe-промпт против NSFW. Ретраи против лимита 45s."""
     en = translate_prompt(prompt)
@@ -733,14 +757,24 @@ async def do_img_gen(message: Message, prompt: str):
     remember_bot_message(message.chat.id, m.message_id)
     await message.chat.do('upload_photo')
     loop = asyncio.get_event_loop()
-    data = await loop.run_in_executor(None, generate_image, prompt)
+
+    data = None
+    for gen_try in range(3):
+        data = await loop.run_in_executor(None, generate_image, prompt)
+        if not data:
+            continue
+        # пост-фильтр: смотрим что нарисовали
+        if await loop.run_in_executor(None, image_nsfw_check, data):
+            print('[imggen] NSFW detected, regen', gen_try + 1, flush=True)
+            data = None
+            continue
+        break
+
     if not data:
         m = await message.reply('Картинка не родилась — сервис генерации зажат лимитами. Кинь запрос через минуту-две.')
         remember_bot_message(message.chat.id, m.message_id)
         return
-    photo = io.BytesIO(data)
-    photo.name = 'gen.jpg'
-    m = await message.reply_photo(BufferedInputFile(photo.getvalue(), filename='gen.jpg'), caption=f'🎨 «{prompt[:150]}»')
+    m = await message.reply_photo(BufferedInputFile(data, filename='gen.jpg'), caption=f'🎨 «{prompt[:150]}»')
     remember_bot_message(message.chat.id, m.message_id)
 
 # ---------------- поиск музыки (iTunes API, фри) ----------------
