@@ -639,29 +639,33 @@ def is_img_gen_request(text: str):
     return None
 
 def generate_image(prompt: str):
-    """Pollinations image → JPEG bytes или None (2 модели на выбор)."""
-    for attempt_url in [
-        'https://image.pollinations.ai/prompt/' + urllib.request.quote(prompt) + '?width=768&height=768&nologo=true',
-        'https://image.pollinations.ai/prompt/' + urllib.request.quote(prompt) + '?width=768&height=768&nologo=true&model=flux',
-    ]:
+    """Pollinations image → JPEG bytes. Ретраи против рейт-лимита 1 img/45s."""
+    base = 'https://image.pollinations.ai/prompt/' + urllib.request.quote(prompt) + '?width=768&height=768&nologo=true'
+    # до 3 попыток с паузой 50с (рейт-лимит 45с на IP)
+    for attempt in range(3):
         try:
-            r = urllib.request.Request(attempt_url, headers={'User-Agent': 'Mozilla/5.0'})
+            r = urllib.request.Request(base, headers={'User-Agent': 'Mozilla/5.0'})
             data = urllib.request.urlopen(r, timeout=180).read()
             if data and len(data) > 1000 and (data[:3] == b'\xff\xd8\xff' or data[:8] == b'\x89PNG\r\n\x1a\n'):
                 return data
             print('[imggen] bad content:', len(data), data[:8], flush=True)
+        except urllib.error.HTTPError as e:
+            print('[imggen] HTTP', e.code, flush=True)
+            if e.code == 402:  # FREE_LIMIT — ждём 50с и ретраим
+                time.sleep(50)
+                continue
         except Exception as e:
-            print('[imggen]', e, flush=True)
+            print('[imggen]', repr(e)[:100], flush=True)
+            time.sleep(5)
     return None
 
 async def do_img_gen(message: Message, prompt: str):
-    uid = message.from_user.id if message.from_user else 0
-    name = sender_tag(message)
+    await message.reply('Рисую, секундам 40-90... 🎨')
     await message.chat.do('upload_photo')
     loop = asyncio.get_event_loop()
     data = await loop.run_in_executor(None, generate_image, prompt)
     if not data:
-        await message.reply('Картинка не родилась, попробуй другой промпт.')
+        await message.reply('Картинка не родилась — сервис генерации зажат лимитами. Кинь запрос через минуту-две.')
         return
     photo = io.BytesIO(data)
     photo.name = 'gen.jpg'
