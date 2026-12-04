@@ -651,6 +651,7 @@ NSFW_WORDS = ('порно', 'porn', 'секс', 'sex', 'голая', 'голые
               'сперм', 'lesbian', 'лесбиян', 'pornhub', 'nsfw', 'sexy', 'секси', 'сексапильн',
               'игрив', 'страстн', 'постель', 'bed', 'lingerie', 'белье', 'нижнее бель',
               'топлес', 'topless', 'раздет', 'без одежды', 'откровенн', 'censored', 'порно-',
+              'купальник', 'бикини', 'bikini', 'swimsuit', 'свимс', 'майка', 'микро-бикини',
               'порнограф', 'orgasm', 'оргазм', 'femboy ну', 'onlyfans')
 
 def is_nsfw_prompt(prompt: str) -> bool:
@@ -876,15 +877,35 @@ def is_delete_request(text: str) -> bool:
 
 async def do_delete(message: Message):
     chat_id = message.chat.id
-    msgs = _last_bot_messages.get(chat_id, [])
     deleted = 0
-    for mid in reversed(msgs):
-        try:
-            await message.bot.delete_message(chat_id, mid)
-            deleted += 1
-        except Exception:
-            pass
-    _last_bot_messages[chat_id] = []
+
+    # 1) реплай на конкретное сообщение бота → удаляем его
+    if message.reply_to_message and message.reply_to_message.from_user:
+        if message.reply_to_message.from_user.id == BOT_ID:
+            try:
+                await message.bot.delete_message(chat_id, message.reply_to_message.message_id)
+                deleted += 1
+            except Exception as e:
+                print('[del reply]', repr(e)[:120], flush=True)
+        else:
+            try:
+                m = await message.reply('По реплаю могу удалять только СВОИ сообщения, чужие мне ТГ не даёт трогать.')
+                remember_bot_message(chat_id, m.message_id)
+                return
+            except Exception:
+                return
+
+    # 2) без реплая — зачищаем последние свои
+    if deleted == 0:
+        msgs = _last_bot_messages.get(chat_id, [])
+        for mid in reversed(msgs):
+            try:
+                await message.bot.delete_message(chat_id, mid)
+                deleted += 1
+            except Exception:
+                pass
+        _last_bot_messages[chat_id] = []
+
     if deleted:
         try:
             m = await message.reply(f'Убрал {deleted} своих сообщений.')
@@ -893,7 +914,7 @@ async def do_delete(message: Message):
             pass
     else:
         try:
-            m = await message.reply('Нечего удалять, я чист.')
+            m = await message.reply('Нечего удалять (сообщение старше 48ч ТГ не даёт удалить, или я не находил).')
             remember_bot_message(chat_id, m.message_id)
         except Exception:
             pass
