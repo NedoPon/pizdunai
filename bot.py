@@ -14,7 +14,7 @@ import urllib.request
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode, ChatType
-from aiogram.types import Message
+from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from PIL import Image
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -641,14 +641,14 @@ def is_img_gen_request(text: str):
 def generate_image(prompt: str):
     """Pollinations image → JPEG bytes. Ретраи против рейт-лимита 1 img/45s."""
     base = 'https://image.pollinations.ai/prompt/' + urllib.request.quote(prompt) + '?width=768&height=768&nologo=true'
-    # до 3 попыток с паузой 50с (рейт-лимит 45с на IP)
     for attempt in range(3):
         try:
+            print('[imggen] attempt', attempt + 1, flush=True)
             r = urllib.request.Request(base, headers={'User-Agent': 'Mozilla/5.0'})
             data = urllib.request.urlopen(r, timeout=180).read()
+            print('[imggen] got', len(data), 'bytes, magic:', data[:8], flush=True)
             if data and len(data) > 1000 and (data[:3] == b'\xff\xd8\xff' or data[:8] == b'\x89PNG\r\n\x1a\n'):
                 return data
-            print('[imggen] bad content:', len(data), data[:8], flush=True)
         except urllib.error.HTTPError as e:
             print('[imggen] HTTP', e.code, flush=True)
             if e.code == 402:  # FREE_LIMIT — ждём 50с и ретраим
@@ -726,42 +726,59 @@ def search_music(query: str):
     return results
 
 async def do_music_search(message: Message, query: str):
-    uid = message.from_user.id if message.from_user else 0
-    name = sender_tag(message)
+    """Поиск: показывает inline-кнопки с треками; выбор → кидаем превью."""
     await message.chat.do('typing')
     loop = asyncio.get_event_loop()
     tracks = await loop.run_in_executor(None, search_music, query)
     if not tracks:
         await message.reply('Ничего не нашёл, попробуй по-другому назвать.')
         return
-    lines = []
-    for t in tracks[:5]:
+    # сохраняем треки в память процесса (короткий TTL по message id)
+    _music_cache[str(message.message_id)] = tracks
+    btns = []
+    for i, t in enumerate(tracks[:5]):
         yr = f' ({t["year"]})' if t['year'] else ''
-        lines.append(f'🎵 {t["artist"]} — {t["track"]}{yr}')
-    text = f'Нашёл по «{query}»:\n' + '\n'.join(lines)
-    # пробуем скинуть превью первого трека как аудио + обложку
-    t0 = tracks[0]
-    if t0.get('preview'):
-        try:
-            audio_data = urllib.request.urlopen(t0['preview'], timeout=60).read()
-            af = io.BytesIO(audio_data)
-            af.name = (t0['artist'][:20] + ' - ' + t0['track'][:30] + '.mp3').replace(' ', '_')
-            await message.reply_audio(af,
-                title=t0['track'][:60], performer=t0['artist'][:60],
-                caption=text[:800])
+        label = f'{t["artist"]} — {t["track"]}'[:64]
+        btns.append([InlineKeyboardButton(text=label, callback_data=f'mus:{message.message_id}:{i}')])
+    kb = InlineKeyboardMarkup(inline_keyboard=btns)
+    await message.reply(f'🎵 Нашёл по «{query}» — какой скинуть?', reply_markup=kb)
+
+_music_cache = {}
+
+async def on_music_pick(cb):
+    """callback: юзер выбрал трек → качаем превью и шлём."""
+    try:
+        _, mid, idx = cb.data.split(':')
+        tracks = _music_cache.get(mid, [])
+        i = int(idx)
+        if not tracks or i >= len(tracks):
+            await cb.answer('Трек устарел, ищи заново.', show_alert=True)
             return
-        except Exception as e:
-            print('[music audio]', e, flush=True)
-    if t0.get('art'):
-        try:
-            art = urllib.request.urlopen(t0['art'], timeout=30).read()
+        t = tracks[i]
+        await cb.answer()
+        await cb.message.chat.do('upload_document')
+        loop = asyncio.get_event_loop()
+        if t.get('preview'):
+            audio_data = await loop.run_in_executor(
+                None, lambda: urllib.request.urlopen(t['preview'], timeout=60).read())
+            af = io.BytesIO(audio_data)
+            af.name = (t['artist'][:20] + ' - ' + t['track'][:30] + '.mp3').replace(' ', '_')
+            await cb.message.reply_audio(af, title=t['track'][:60], performer=t['artist'][:60],
+                caption=f'🎵 {t["artist"]} — {t["track"]}' + (f' ({t["year"]})' if t.get("year") else ''))
+        elif t.get('art'):
+            art = await loop.run_in_executor(
+                None, lambda: urllib.request.urlopen(t['art'], timeout=30).read())
             pf = io.BytesIO(art)
             pf.name = 'cover.jpg'
-            await message.reply_photo(pf, caption=text[:900])
-            return
-        except Exception as e:
-            print('[music art]', e, flush=True)
-    await message.reply(text[:4000])
+            await cb.message.reply_photo(pf, caption=f'🎵 {t["artist"]} — {t["track"]}')
+        else:
+            await cb.message.reply(f'🎵 {t["artist"]} — {t["track"]} (превью нет)')
+    except Exception as e:
+        print('[music pick]', e, flush=True)
+        try:
+            await cb.answer('Ошибка, попробуй ещё раз.', show_alert=True)
+        except Exception:
+            pass
 
 def extract_replied_text(message: Message) -> str:
     r = message.reply_to_message
@@ -785,6 +802,10 @@ def extract_replied_text(message: Message) -> str:
 
 # ---------------- handlers ----------------
 dp = Dispatcher()
+
+@dp.callback_query(F.data.startswith('mus:'))
+async def cb_music(cb: CallbackQuery):
+    await on_music_pick(cb)
 
 @dp.message(F.photo)
 async def on_photo(message: Message):
