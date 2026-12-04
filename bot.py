@@ -973,6 +973,66 @@ async def on_music_pick(cb):
         except Exception:
             pass
 
+# ---------------- кружки (TTS голос + видео) ----------------
+def is_say_request(text: str):
+    """'скажи/наговори/произнеси [текст]' → текст для озвучки или None."""
+    t = strip_trigger(text)
+    m = re.match(r'^(?:скажи|наговори|произнеси|озвучь|озвучи|голосом)\s+(?:мне\s+)?(.+)$', t)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    return None
+
+def make_circlenote(text: str):
+    """Текст → mp4 кружок (gTTS голос + статичная аватарка). JPEG-совместимо с sendVideoNote."""
+    try:
+        from gtts import gTTS
+        # текст до 900 символов (лимит кружка ~60с, gTTS 4.1с/100симв)
+        t = text[:900]
+        mp3 = os.path.join(BASE, 'tmp_tts.mp3')
+        gTTS(t, lang='ru').save(mp3)
+        # аватарка (кэшируем)
+        avatar = os.path.join(BASE, 'bot_avatar.jpg')
+        if not os.path.exists(avatar):
+            from PIL import Image as PILImage, ImageDraw
+            img = PILImage.new('RGB', (720, 720), (40, 40, 50))
+            dr = ImageDraw.Draw(img)
+            dr.ellipse([200, 200, 520, 520], fill=(255, 200, 60))
+            try:
+                # крупная надпись
+                dr.text((250, 340), 'ПИЗДУНАЙ', fill=(0, 0, 0))
+            except Exception:
+                pass
+            img.save(avatar, quality=90)
+        mp4 = os.path.join(BASE, 'tmp_circle.mp4')
+        subprocess.run([FFMPEG, '-y',
+                        '-loop', '1', '-i', avatar,
+                        '-i', mp3,
+                        '-c:v', 'libx264', '-tune', 'stillimage',
+                        '-c:a', 'aac', '-b:a', '128k',
+                        '-pix_fmt', 'yuv420p', '-shortest',
+                        '-vf', 'scale=720:720',
+                        '-movflags', '+faststart',
+                        mp4], capture_output=True, timeout=180)
+        if os.path.exists(mp4) and os.path.getsize(mp4) > 5000:
+            with open(mp4, 'rb') as f:
+                return f.read()
+        return None
+    except Exception as e:
+        print('[circle]', repr(e)[:150], flush=True)
+        return None
+
+async def do_say(message: Message, text: str):
+    await message.chat.do('upload_video')
+    loop = asyncio.get_event_loop()
+    data = await loop.run_in_executor(None, make_circlenote, text)
+    if not data:
+        m = await message.reply('Кружок не собрался, попробуй ещё раз.')
+        remember_bot_message(message.chat.id, m.message_id)
+        return
+    m = await message.reply_video_note(BufferedInputFile(data, filename='circle.mp4'))
+    remember_bot_message(message.chat.id, m.message_id)
+
+
 def extract_replied_text(message: Message) -> str:
     r = message.reply_to_message
     if not r:
@@ -1209,6 +1269,10 @@ async def on_text(message: Message):
         if mq and is_addressed(message):
             await do_music_search(message, mq)
             return
+        say = is_say_request(text)
+        if say and is_addressed(message):
+            await do_say(message, say)
+            return
         if not is_addressed(message):
             return
     else:
@@ -1223,6 +1287,10 @@ async def on_text(message: Message):
         mq = is_music_request(text)
         if mq:
             await do_music_search(message, mq)
+            return
+        say = is_say_request(text)
+        if say:
+            await do_say(message, say)
             return
 
     await reply_with_brain(message, text, replied_text=extract_replied_text(message))
