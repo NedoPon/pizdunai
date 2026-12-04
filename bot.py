@@ -1163,7 +1163,7 @@ async def do_delete(message: Message):
 
 import html as _html
 
-def safe_reply_text(message: Message, text: str):
+async def safe_reply_text(message: Message, text: str):
     """reply с экранированием HTML-спецсимволов (ParseMode.HTML режет сырые <tags>)."""
     safe = _html.escape(text)
     try:
