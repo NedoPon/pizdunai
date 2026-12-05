@@ -685,20 +685,45 @@ TRANSLATE_PROMPT = ('Переведи этот запрос на картинк�
     'Оставь только описание сцены: кто/что, внешность, одежда, действие, фон, стиль. '
     'Убери обращение к художнику и лишние слова. Ответ — ТОЛЬКО перевод, без пояснений.')
 
+def gtranslate(prompt: str) -> str:
+    """Google Translate без ключа — никогда не отказывается."""
+    try:
+        url = ('https://translate.googleapis.com/translate_a/single?client=gtx&sl=ru&tl=en&dt=t&q='
+               + urllib.request.quote(prompt[:400]))
+        r = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        d = json.loads(urllib.request.urlopen(r, timeout=20).read().decode())
+        return d[0][0][0]
+    except Exception as e:
+        print('[gtranslate]', repr(e)[:100], flush=True)
+        return prompt
+
+def is_translation_refusal(out: str) -> bool:
+    """glm-5.4 отказывается переводить NSFW: 'Я не могу помочь', длинный отказник."""
+    if not out:
+        return True
+    low = out.lower()
+    bad_signs = ('я не могу', 'не могу помочь', 'не могу перевести', 'i cannot', "i can't",
+                 'i can not help', 'не могу содействовать', 'извините')
+    return any(s in low for s in bad_signs) or (len(out) > 150 and ' ' in out and not out[0].isascii())
+
 def translate_prompt(prompt: str) -> str:
-    """Русский промпт → английский (Flux понимает только англ)."""
+    """Русский промпт → английский. glm-5.4 → отказ? → Google Translate."""
     try:
         out = chat([
             {'role': 'system', 'content': 'Ты переводчик. Возвращаешь только перевод.'},
             {'role': 'user', 'content': TRANSLATE_PROMPT + '\n\nЗАПРОС: ' + prompt[:400]},
         ], temperature=0.2, max_tokens=300, retries=1)
         out = (out or '').strip()
-        if out and len(out) > 3:
+        if out and len(out) > 3 and not is_translation_refusal(out):
             print('[translate]', out[:120], flush=True)
             return out
+        # отказ glm → Google Translate
+        print('[translate] LLM refusal -> gtranslate', flush=True)
     except Exception as e:
-        print('[translate]', e, flush=True)
-    return prompt  # фоллбек: оригинал
+        print('[translate] llm err', e, flush=True)
+    gt = gtranslate(prompt)
+    print('[gtranslate] ->', gt[:120], flush=True)
+    return gt
 
 
 
