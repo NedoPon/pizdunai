@@ -35,6 +35,8 @@ if not BOT_TOKEN:
     print('=== НЕТ ТОКЕНА ===', flush=True)
     sys.exit(1)
 
+CENSORED = os.environ.get('CENSORED', 'false').lower() in ('1', 'true', 'yes')
+
 FFMPEG = None
 try:
     import imageio_ffmpeg
@@ -752,10 +754,10 @@ def generate_image_pollinations(prompt: str, seed=None):
     """Фоллбек: Pollinations sana (не идеальный фильтр, но Falconsai ловит)."""
     try:
         en = translate_prompt(prompt)
-        safe = en + ', safe for work, family friendly, fully clothed, no nudity, sfw'
+        safe = en if not CENSORED else en + ', safe for work, family friendly, fully clothed'
         seed_part = f'&seed={seed}' if seed is not None else ''
         url = (POLLI_BASE + urllib.request.quote(safe)
-               + '?width=768&height=768&nologo=true&safe=true&model=turbo' + seed_part)
+               + '?width=768&height=768&nologo=true&model=turbo' + seed_part)
         for attempt in range(2):
             try:
                 r = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
@@ -781,7 +783,7 @@ def generate_image(prompt: str, seed=None):
     Возвращает JPEG-байты (конверт из webp) или None."""
     try:
         en = translate_prompt(prompt)
-        full = en + ', fully clothed, safe for work'
+        full = en if not CENSORED else en + ', fully clothed, safe for work'
         payload = {"data": [full, seed if seed is not None else random.randint(0, 999999),
                             True, 768, 768, 4]}
         r = urllib.request.Request(FLUX_SPACE + 'gradio_api/call/infer',
@@ -829,7 +831,7 @@ def generate_image(prompt: str, seed=None):
         return None
 
 async def do_img_gen(message: Message, prompt: str):
-    if is_nsfw_prompt(prompt) or await asyncio.to_thread(nsfw_llm_check, prompt):
+    if CENSORED and (is_nsfw_prompt(prompt) or await asyncio.to_thread(nsfw_llm_check, prompt)):
         m = await message.reply('Не буду такое рисовать. Давай нормальный запрос.')
         remember_bot_message(message.chat.id, m.message_id)
         return
@@ -846,8 +848,8 @@ async def do_img_gen(message: Message, prompt: str):
         data = await loop.run_in_executor(None, gen_fn, prompt, seed)
         if not data:
             continue
-        # пост-фильтр: смотрим что нарисовали
-        if await loop.run_in_executor(None, image_nsfw_check, data):
+        # пост-фильтр: смотрим что нарисовали (только если CENSORED)
+        if CENSORED and await loop.run_in_executor(None, image_nsfw_check, data):
             print('[imggen] NSFW detected, regen', gen_try + 1, 'seed', seed, flush=True)
             data = None
             continue
