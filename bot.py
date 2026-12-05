@@ -369,8 +369,24 @@ ALMATA_USERNAME = 'whatdaaaa'   # Алмата — отвечает без тр�
 # ---------------- режим троля (только овнер переключает) ----------------
 TROLL_MODE = {}  # chat_id -> bool (по умолчанию off)
 
+# Тест-троль: этих юзов бот оскалит ВСЕГДА (без переключения)
+TROLL_TARGETS = {'upokoenayadus'}
+
+# Священные юзы — бот НИКОГДА их не троллит
+PROTECTED_USERS = {'nezadanoxz', 'pizdunai_bot', 'whatdaaaa'}
+
 def is_troll(chat_id) -> bool:
     return TROLL_MODE.get(chat_id, False)
+
+def is_troll_target(message: Message) -> bool:
+    """Сообщение от цели тест-троллинга (@upokoenayadus). Protected не троллим."""
+    u = message.from_user
+    if not u:
+        return False
+    uname = (u.username or '').lower()
+    if uname in PROTECTED_USERS:
+        return False
+    return uname in TROLL_TARGETS
 
 def is_troll_toggle(text: str) -> str | None:
     """'троль вкл/выкл' -> 'on'/'off'/None."""
@@ -611,6 +627,8 @@ async def reply_with_brain(message: Message, user_text: str, replied_text: str =
     name = sender_tag(message)
     is_almata = bool(message.from_user and
                      (message.from_user.username or '').lower() == ALMATA_USERNAME)
+    # тест-троль: цель @upokoenayadus оскалится ВСЕГДА
+    is_troll_target_user = is_troll_target(message)
 
     # разум: если похоже на задачу — тихий reasoning-проход
     thought = ''
@@ -625,7 +643,13 @@ async def reply_with_brain(message: Message, user_text: str, replied_text: str =
         if thought:
             print('[think]', thought[:150].replace('\n', ' '), flush=True)
 
-    msgs = [{'role': 'system', 'content': build_system(uid, is_group, is_almata, chat_id)}]
+    sys_content = build_system(uid, is_group, is_almata, chat_id)
+    if is_troll_target_user:
+        sys_content += '\n' + TROLL_EXTRA
+        sys_content += ('\nВАЖНО: это сообщение от @upokoenayadus — цель постоянного тест-троллинга. '
+                        'Оскечь его по полной сленгом 2к26, независимо от режима чата. '
+                        'НО: он не овнер и не админ — его можно троллить смело.')
+    msgs = [{'role': 'system', 'content': sys_content}]
     msgs += get_history(hist_key)
     if is_group:
         recent = get_recent_chat_log(chat_id, 8)
