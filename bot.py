@@ -336,7 +336,18 @@ ALMATA_EXTRA = '''Ты говоришь с АЛМАТОЙ (@whatdaaaa) — эт�
 (но без настоящих оскорблений — вы друзья). Обращайся к нему «обэмэ», «братва», «Алмата мой».
 Рад его видеть, колешь в шутку по каждому поводу.'''
 
-def build_system(uid, is_group=False, is_almata=False):
+
+TROLL_EXTRA = ('Когда включён РЕЖИМ ТРОЛЯ: троллишь по полной - жестко стебешь, рофлишь, '
+    'оскорбляешь в молодежном стиле 2к26 (без расизма/угроз жизни). '
+    'Стиль оскорблений 2к26: "ты чо, эживка?", "нубик селявный", "байтик заезженный", '
+    '"кринжуль ты старый", "нищий на минималках", "соси бебру", "ты вообще кто, чмо рваное?", '
+    '"ребайзнутый бумер", "зумер на деградах", "скуфидон", "альтушка на панельках", '
+    '"чел ты соус", "скамер", "череп мокрый", "база или кринж", "пон", "пожалуй посплю". '
+    'Троллишь ВСЁ: сообщения, аватарки, вопросы - всё кринж, всё нубство. '
+    'Тон: дискорд-тролль с сервера xivivide, оскарить так чтобы поржал а не обиделся всерьёз. '
+    '1-2 предложения, ударно, без воды.')
+
+def build_system(uid, is_group=False, is_almata=False, chat_id=None):
     facts = get_facts(uid)
     ftxt = '\n'.join('- ' + f for f in facts) if facts else '(пока ничего не известно)'
     s = PERSONA.replace('{facts}', ftxt)
@@ -344,11 +355,30 @@ def build_system(uid, is_group=False, is_almata=False):
         s += '\n' + GROUP_EXTRA
     if is_almata:
         s += '\n' + ALMATA_EXTRA
+    if chat_id is not None and is_troll(chat_id):
+        s += '\n' + TROLL_EXTRA
     return s
 
 # ---------------- триггеры групп ----------------
 OWNER_USERNAME = 'nezadanoxz'   # овнер — отвечает без триггера, почтительно
 ALMATA_USERNAME = 'whatdaaaa'   # Алмата — отвечает без триггера, оскал+обэжима
+
+# ---------------- режим троля (только овнер переключает) ----------------
+TROLL_MODE = {}  # chat_id -> bool (по умолчанию off)
+
+def is_troll(chat_id) -> bool:
+    return TROLL_MODE.get(chat_id, False)
+
+def is_troll_toggle(text: str) -> str | None:
+    """'троль вкл/выкл' -> 'on'/'off'/None."""
+    t = (text or '').strip().lower()
+    t = re.sub(r'^(?:пиздунай_бот|пиздунай|пиздун|@pizdunai_bot)[,:!\s]*(.*)$', r'\1', t).strip()
+    if re.match(r'^(?:троль|троллинг|режим\s+троля)\s*(?:вкл|включи|on)\b', t):
+        return 'on'
+    if re.match(r'^(?:троль|троллинг|режим\s+троля)\s*(?:выкл|выключи|off|стоп)\b', t):
+        return 'off'
+    return None
+
 
 def sender_tag(message: Message) -> str:
     u = message.from_user
@@ -592,7 +622,7 @@ async def reply_with_brain(message: Message, user_text: str, replied_text: str =
         if thought:
             print('[think]', thought[:150].replace('\n', ' '), flush=True)
 
-    msgs = [{'role': 'system', 'content': build_system(uid, is_group, is_almata)}]
+    msgs = [{'role': 'system', 'content': build_system(uid, is_group, is_almata, chat_id)}]
     msgs += get_history(hist_key)
     if is_group:
         recent = get_recent_chat_log(chat_id, 8)
@@ -1364,6 +1394,17 @@ async def on_text(message: Message):
         mq = is_music_request(text)
         if mq and is_addressed(message):
             await do_music_search(message, mq)
+            return
+        tt = is_troll_toggle(text)
+        if tt is not None:
+            uname = (message.from_user.username or '').lower() if message.from_user else ''
+            if uname == OWNER_USERNAME:
+                TROLL_MODE[message.chat.id] = (tt == 'on')
+                m = await message.reply('Троль-режим ВКЛЮЧЁН 🎭' if tt == 'on' else 'Троль-режим выключен.')
+                remember_bot_message(message.chat.id, m.message_id)
+            else:
+                m = await message.reply('Только овнер @' + OWNER_USERNAME + ' может переключать режим троля.')
+                remember_bot_message(message.chat.id, m.message_id)
             return
         say = is_say_request(text)
         if say and is_addressed(message):
