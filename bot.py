@@ -368,11 +368,11 @@ ALMATA_USERNAME = 'whatdaaaa'   # Алмата — отвечает без тр�
 # ---------------- режим троля (только овнер переключает) ----------------
 TROLL_MODE = {}  # chat_id -> bool (по умолчанию off)
 
-# Тест-троль: этих юзов бот оскалит ВСЕГДА (без переключения)
-TROLL_TARGETS = {'upokoenayadus'}
+# Тролль-цели: этих юзов бот оскалит ВСЕГДА (без переключения)
+TROLL_TARGETS = set()  # пусто — twinc овнера не троллим
 
 # Священные юзы — бот НИКОГДА их не троллит
-PROTECTED_USERS = {'nezadanoxz', 'pizdunai_bot', 'whatdaaaa'}
+PROTECTED_USERS = {'nezadanoxz', 'upokoenayadus', 'pizdunai_bot', 'whatdaaaa'}  # включая твинк овнера
 
 def is_troll(chat_id) -> bool:
     return TROLL_MODE.get(chat_id, False)
@@ -398,24 +398,26 @@ def is_troll_toggle(text: str) -> str | None:
     return None
 
 
+OWNER_USERNAMES = {'nezadanoxz', 'upokoenayadus'}  # овнер + твинк
+
 def sender_tag(message: Message) -> str:
     u = message.from_user
     if not u:
         return 'кто-то'
     name = u.first_name or 'чел'
     uname = (u.username or '').lower()
-    if uname == OWNER_USERNAME:
-        return f'{name} [@{OWNER_USERNAME}, ОВНЕР — твой хозяин]'
+    if uname in OWNER_USERNAMES:
+        return f'{name} [@{uname}, ОВНЕР — твой хозяин]'
     if uname == ALMATA_USERNAME:
         return f'{name} [@{ALMATA_USERNAME}, это Алмата — твой закадычный друг/обэжима]'
     return name
 
 def is_vip(message: Message) -> bool:
-    """Только Алмата — бот откликается на него без триггера."""
+    """Алмата или твинк овнера — бот откликается без триггера."""
     u = message.from_user
     if not u:
         return False
-    return (u.username or '').lower() == ALMATA_USERNAME
+    return (u.username or '').lower() in (ALMATA_USERNAME, 'upokoenayadus')
 
 def is_addressed(message: Message) -> bool:
     ct = message.chat.type
@@ -1424,7 +1426,7 @@ async def on_text(message: Message):
         tt = is_troll_toggle(text)
         if tt is not None:
             uname = (message.from_user.username or '').lower() if message.from_user else ''
-            if uname == OWNER_USERNAME:
+            if uname in OWNER_USERNAMES:
                 TROLL_MODE[message.chat.id] = (tt == 'on')
                 m = await message.reply('Троль-режим ВКЛЮЧЁН 🎭' if tt == 'on' else 'Троль-режим выключен.')
                 remember_bot_message(message.chat.id, m.message_id)
