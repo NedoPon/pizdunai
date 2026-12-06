@@ -183,6 +183,27 @@ def chat(messages, temperature=0.9, max_tokens=1500, retries=2):
             with urllib.request.urlopen(req, timeout=120) as r:
                 d = json.loads(r.read().decode('utf-8'))
             return (d['choices'][0]['message'].get('content') or '').strip()
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code == 402:
+                print('[chat] 402 balance -> fallback glm-5-3-flash', flush=True)
+                fb = json.loads(body.decode())
+                fb['model'] = 'glm-5-3-flash'
+                try:
+                    req2 = urllib.request.Request(API_BASE + '/chat/completions',
+                                                  data=json.dumps(fb).encode(),
+                                                  headers={'Content-Type': 'application/json',
+                                                           'Authorization': 'Bearer ' + API_KEY,
+                                                           'User-Agent': 'Mozilla/5.0'})
+                    with urllib.request.urlopen(req2, timeout=120) as r2:
+                        d2 = json.loads(r2.read().decode('utf-8'))
+                    return (d2['choices'][0]['message'].get('content') or '').strip()
+                except Exception as e2:
+                    print('[chat fallback err]', repr(e2)[:120], flush=True)
+                    time.sleep(5)
+                    continue
+            print('[chat retry %d]' % attempt, e, flush=True)
+            time.sleep(2)
         except Exception as e:
             last_err = e
             print('[chat retry %d]' % attempt, e, flush=True)
