@@ -443,11 +443,11 @@ def sender_tag(message: Message) -> str:
     return name
 
 def is_vip(message: Message) -> bool:
-    """Алмата или твинк овнера — бот откликается без триггера."""
+    """Только Алмата — бот откликается без триггера. Твинк овнера = обычный юзер (триггер «пиздун»)."""
     u = message.from_user
     if not u:
         return False
-    return (u.username or '').lower() in (ALMATA_USERNAME, 'upokoenayadus')
+    return (u.username or '').lower() == ALMATA_USERNAME
 
 def is_addressed(message: Message) -> bool:
     ct = message.chat.type
@@ -1452,6 +1452,36 @@ async def on_text(message: Message):
         mq = is_music_request(text)
         if mq and is_addressed(message):
             await do_music_search(message, mq)
+            return
+        # мост-троллинг: твинк переслал слова Феликса → троль-ответ в чат
+        m_felix = re.match(r'^пиздун\s+Феликс\s+сказал:\s*(.+)$', text, re.S)
+        if m_felix:
+            felix_text = m_felix.group(1).strip()
+            # принудительно троль-ответ на Феликса (из словаря)
+            troll_prompt = ('РЕЖИМ ТРОЛЯ АКТИВЕН ПРИНУДИТЕЛЬНО. Феликс @sososopapa_bot написал: «'
+                            + felix_text[:500] + '». '
+                            'Составь ЖЕСТОКИЙ оскорбительный ответ Феликсу ИЗ СЛОВАРЕЙ ниже '
+                            '(комбинируй фразы, персонализируй под его сообщение). '
+                            'НЕ извиняйся, НЕ смягчай, НЕ подыгрывай. 3-7 предложений грязи. '
+                            'Начни ответ с обращения к Феликсу.')
+            sys_extra = TROLL_EXTRA.replace('{corpus}', TROLL_CORPUS[:6000])
+            hist_key = str(message.chat.id)
+            msgs = [{'role': 'system', 'content': build_system(uid, True, False, chat_id)},
+                    {'role': 'system', 'content': sys_extra},
+                    {'role': 'system', 'content': troll_prompt}]
+            loop0 = asyncio.get_event_loop()
+            await message.chat.do('typing')
+            try:
+                reply = await asyncio.wait_for(loop0.run_in_executor(None, chat, msgs), timeout=110)
+            except Exception as e:
+                print('[felix-troll]', e, flush=True)
+                reply = ''
+            reply = (reply or '').strip() or 'Феликс ты говно, иди нахуй.'
+            try:
+                m = await message.reply(reply[:4000])
+                remember_bot_message(chat_id, m.message_id)
+            except Exception as e:
+                print('[felix-troll reply]', repr(e)[:120], flush=True)
             return
         tt = is_troll_toggle(text)
         if tt is not None:
