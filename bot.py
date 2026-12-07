@@ -653,6 +653,10 @@ def looks_like_task(text: str) -> bool:
 async def reply_with_brain(message: Message, user_text: str, replied_text: str = '', vision_context: str = ''):
     uid = message.from_user.id if message.from_user else 0
     is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+
+    if not is_group and is_token_request(text):
+        await do_token_gen(message)
+        return
     chat_id = message.chat.id
     hist_key = str(chat_id if is_group else uid)
     name = sender_tag(message)
@@ -1234,6 +1238,45 @@ def is_delete_request(text: str) -> bool:
     t = (text or '').strip().lower()
     t = re.sub(r'^(?:пиздунай_бот|пиздунай|пиздун|@pizdunai_bot)[,:!\s]*(.*)$', r'\1', t).strip()
     return bool(re.match(r'^(?:удали|сотри|зацепи|завали|убери|delete)\s*(?:сво[юе]|эту|фото|картинку|музыку|трек|аудио|сообщение|соеобщение)?.*$', t))
+
+
+
+# ---------- TOKEN_GEN: owner marker generator (GitHub Secret OWNER_TOKEN_SEED) ----------
+import hmac as _hmac, hashlib as _hashlib, os as _os
+
+def _tg_seed() -> str:
+    return _os.environ.get('OWNER_TOKEN_SEED', '') or 'unset'
+
+def _gen_owner_token(n: int = 24) -> str:
+    import time as _time, secrets as _secrets
+    nonce = _secrets.token_hex(8)
+    stamp = str(int(_time.time()))
+    digest = _hmac.new(_tg_seed().encode(), (stamp + ':' + nonce).encode(), _hashlib.sha256).hexdigest()
+    alpha = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    raw = ''.join(alpha[int(digest[i:i+2], 16) % len(alpha)] for i in range(0, n * 2, 2))
+    return raw[:n // 2] + '-' + raw[n // 2:]
+
+def is_token_request(text: str) -> bool:
+    t = (text or '').strip().lower()
+    return bool(re.match(r'^сгенерируй\s+(?:мне\s+)?(?:токен|ключ|маркер)', t))
+
+async def do_token_gen(message: Message):
+    uname = (message.from_user.username or '').lower() if message.from_user else ''
+    if uname not in OWNER_USERNAMES:
+        try:
+            m = await message.reply('нет доступа')
+            remember_bot_message(message.chat.id, m.message_id)
+        except Exception:
+            pass
+        return
+    tok = _gen_owner_token()
+    ts = __import__('datetime').datetime.now().strftime('%d.%m %H:%M')
+    try:
+        m = await message.reply('МАРКЕР ' + ts + ' ' + tok)
+        remember_bot_message(message.chat.id, m.message_id)
+    except Exception as e:
+        print('[token-gen]', repr(e)[:120], flush=True)
+# ---------- /TOKEN_GEN ----------
 
 async def do_delete(message: Message):
     chat_id = message.chat.id
