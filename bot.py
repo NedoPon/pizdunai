@@ -15,7 +15,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode, ChatType
 from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, BufferedInputFile, WebAppInfo
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandStart, CommandObject
 from PIL import Image
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -412,8 +412,10 @@ db.execute('''CREATE TABLE IF NOT EXISTS shop_orders_old_v4(
 try:
     cols = [r[1] for r in db.execute('PRAGMA table_info(shop_orders)').fetchall()]
     if 'server' not in cols:
-        # миграция старой таблицы без полей визарда
-        db.execute('DROP TABLE shop_orders_old_v4')
+        # миграция старой таблицы (возможно вообще без method): переименовываем и переносим что есть
+        old_cols = [r[1] for r in db.execute('PRAGMA table_info(shop_orders)').fetchall()]
+        has_method = 'method' in old_cols
+        db.execute('DROP TABLE IF EXISTS shop_orders_old_v4')
         db.execute('ALTER TABLE shop_orders RENAME TO shop_orders_old_v4')
         db.execute('''CREATE TABLE shop_orders(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -421,9 +423,14 @@ try:
             qty INTEGER, sum INTEGER, method TEXT,
             server TEXT, ftp TEXT, nick TEXT,
             ts REAL, status TEXT DEFAULT 'new')''')
-        db.execute('''INSERT INTO shop_orders(id, user_id, uname, item_id, item_name, qty, sum, method, ts, status)
-                      SELECT id, user_id, uname, item_id, item_name, qty, sum, method, ts, status
-                      FROM shop_orders_old_v4''')
+        if has_method:
+            db.execute('''INSERT INTO shop_orders(id, user_id, uname, item_id, item_name, qty, sum, method, ts, status)
+                          SELECT id, user_id, uname, item_id, item_name, qty, sum, method, ts, status
+                          FROM shop_orders_old_v4''')
+        else:
+            db.execute('''INSERT INTO shop_orders(id, user_id, uname, item_id, item_name, qty, sum, method, ts, status)
+                          SELECT id, user_id, uname, item_id, item_name, qty, sum, 'sbp', ts, status
+                          FROM shop_orders_old_v4''')
         db.execute('DROP TABLE shop_orders_old_v4')
         db.commit()
         print('[db] shop_orders migrated + server/ftp/nick', flush=True)
@@ -1647,16 +1654,41 @@ async def on_audio(message: Message):
         await reply_with_brain(message,
             f'[музыка от {name}: «{head}», {au.duration // 60}:{au.duration % 60:02d}, слов не расслышал]. Откомментируй.')
 
-@dp.message(Command('start'))
-async def cmd_start(message: Message):
+@dp.message(CommandStart())
+async def cmd_start(message: Message, command: CommandObject = None):
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text='🛒 Открыть шоп NeDano Studio',
                              web_app=WebAppInfo(url=SHOP_URL))
     ]])
+    # deep-link пополнения: t.me/bot?start=topup_N → сразу выставляем счёт Stars
+    args = (command.args or '').strip() if command else ''
+    m_top = re.match(r'^topup_(\d+)$', args)
+    if m_top:
+        summ = max(10, min(100000, int(m_top.group(1))))
+        uid = message.from_user.id
+        stars_amt = max(1, round(summ * STARS_PER_RUB))
+        try:
+            from aiogram.types import LabeledPrice
+            await bot_inst.send_invoice(
+                chat_id=message.chat.id,
+                title=f'Пополнение баланса {summ} ₽',
+                description=f'NeDano Studio: +{summ} ₽ на баланс шопа',
+                payload=f'topup:{uid}:{summ}',
+                currency='XTR',
+                prices=[LabeledPrice(label='Пополнение', amount=stars_amt)])
+            shop_log('TOPUP-INVOICE-DEEPLINK', uid, f'@{message.from_user.username or ""}',
+                     f'{summ} RUB = {stars_amt} stars')
+            m = await message.answer('⭐ Счёт выше — оплати, и баланс зачислится автоматически. Потом открывай шоп и покупай!', reply_markup=kb)
+            remember_bot_message(message.chat.id, m.message_id)
+        except Exception as e:
+            print('[topup deeplink]', repr(e)[:150], flush=True)
+            m = await message.answer('⚠️ Не получилось выставить счёт. Напиши овнеру @nezadanoxz.', reply_markup=kb)
+            remember_bot_message(message.chat.id, m.message_id)
+        return
     await message.answer(
         '🔥 <b>NeDano Studio</b> — сливы модов, доработки, готовые серверы CRMP/BR.\n\n'
         '🛒 Шоп — кнопка ниже или в меню бота (снизу).\n'
-        '💳 Оплата: Stars (счёт от бота) / СБП в лс / NFT-подарок.\n'
+        '💳 Оплата: баланс (пополняется Stars/СБП/NFT в шопе).\n'
         '❓ Поддержка — вкладка 💬 в шопе или просто напиши сюда.',
         reply_markup=kb)
 
