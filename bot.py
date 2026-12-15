@@ -1835,6 +1835,19 @@ async def cmd_topup(message: Message):
         '🎁 <b>NFT-подарок</b> — кинь NFT на юзку овнера @nezadanoxz, он начислит стоимость.',
         reply_markup=kb)
 
+@dp.message(Command('mybal'))
+async def cmd_mybal(message: Message):
+    """Актуальный баланс юзера (для ручного синка с аппом)."""
+    bal = await asyncio.to_thread(get_balance, message.from_user.id)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text='🛒 Открыть шоп', web_app=WebAppInfo(url=SHOP_URL))
+    ]])
+    m2 = await message.answer(
+        f'💰 Твой актуальный баланс: <b>{bal} ₽</b>\n\n'
+        f'Введи эту цифру в апп: Профиль → «Обновить баланс» → введи {bal} → Сохранить.',
+        reply_markup=kb)
+    remember_bot_message(message.chat.id, m2.message_id)
+
 def trigger_amx_deploy(order_id):
     """Запуск deploy-воркфлоу: бот-раннер сам зальёт .amx клиенту по FTP (овнеру делать нечего).
     Данные заказа (ftp/server/nick/user_id) пишем в release-asset deploy_order.json — воркфлоу их заберёт."""
