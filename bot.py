@@ -1670,18 +1670,18 @@ async def on_other(message: Message):
             item_name = str(data.get('name', 'товар'))[:100]
             qty = int(data.get('qty') or 1)
             summ = int(data.get('sum') or 0)
-            method = str(data.get('method') or 'sbp')  # sbp | stars | nft | install
+            method = str(data.get('method') or 'sbp')  # sbp | stars | nft | install | install_free
             method_label = {'sbp': '🏦 СБП', 'stars': '⭐ Stars', 'nft': '🎁 NFT-подарок',
-                            'install': '🖥️ Установка на сервер'}.get(method, method)
+                            'install': '🖥️ Заливка (услуга)', 'install_free': '✅ Заливка (в комплекте)'}.get(method, method)
             cur = await asyncio.to_thread(
                 db.execute,
                 'INSERT INTO shop_orders(user_id, uname, item_id, item_name, qty, sum, method, ts) VALUES(?,?,?,?,?,?,?,?)',
                 (uid, uname, str(data.get('item', ''))[:60], item_name, qty, summ, method, time.time()))
             db.commit()
             order_id = cur.lastrowid
-            # данные установки (визард): сервер/доступы/ник — только овнеру в лс
+            # данные сервера из визарда: в любой заявке с полем server (услуга или бесплатная заливка)
             install_extra = ''
-            if method == 'install':
+            if data.get('server'):
                 srv = str(data.get('server') or '—')[:60]
                 ftp = str(data.get('ftp') or '—')[:200]
                 mysql = str(data.get('mysql') or '—')[:200]
