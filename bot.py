@@ -250,6 +250,17 @@ def get_balance(uid):
     except Exception:
         return 0
 
+# ---------------- логгер покупок (shop_log.txt на раннере + консоль) ----------------
+SHOP_LOG = os.path.join(BASE, 'shop_log.txt')
+def shop_log(event, uid, uname, detail):
+    line = f'{time.strftime("%d.%m %H:%M:%S")} | {event} | uid={uid} {uname} | {detail}'
+    print('[SHOP] ' + line, flush=True)
+    try:
+        with open(SHOP_LOG, 'a', encoding='utf-8') as f:
+            f.write(line + '\n')
+    except Exception:
+        pass
+
 def push_user_orders(uid):
     """Дублируем последние заказы юзера в публичный JSON (для вкладки «Мои заказы» в аппе).
     Пишем только безобидные поля: товар, кол-во, сумма, статус, время. Доступы FTP/MySQL НЕ попадают."""
@@ -1670,7 +1681,7 @@ async def cmd_orders(message: Message):
         lambda: db.execute(
             'SELECT id, uname, item_name, qty, sum, method, status, ts FROM shop_orders ORDER BY id DESC LIMIT 15').fetchall())
     if not rows:
-        return await message.answer('Заказов пока нет.')
+        return await message.answer('Заказов пока нет.\n\n👑 Подсказка: когда клиент оформит заказ — он придёт тебе в лс с кнопками ✅/❌. Жми ✅ — автозаливка .amx запустится сама.')
     ml = {'sbp': '🏦', 'stars': '⭐', 'nft': '💎'}
     sl = {'new': '🆕новый', 'invoice': '⭐счёт выслан', 'paid': '✅оплачен', 'deny': '❌отказ'}
     lines = []
@@ -1696,6 +1707,7 @@ async def on_successful_payment(message: Message):
         try:
             _, uid, summ = payload.split(':')
             newbal = await asyncio.to_thread(add_balance, int(uid), int(summ))
+            shop_log('TOPUP-PAID-STARS', int(uid), f'@{message.from_user.username or ""}', f'+{summ} RUB, balance={newbal}')
             m = await message.reply(f'✅ Баланс пополнен на {summ} ₽. Доступно: {newbal} ₽.\nОткрой /shop — покупай!')
             remember_bot_message(message.chat.id, m.message_id)
             await deliver_owner(f'⭐ ПОПОЛНЕНИЕ БАЛАНСА: {summ} ₽ звёздами от @{message.from_user.username or message.from_user.id} (id {uid}).')
@@ -1747,6 +1759,7 @@ async def cmd_addbal(message: Message):
             return await message.answer(f'Не нашёл user_id для @{target}. Пусть напишет боту, потом повтори.')
         target = str(row[0])
     newbal = await asyncio.to_thread(add_balance, int(target), summ)
+    shop_log('TOPUP-OWNER', int(target), f'@{target}', f'+{summ} RUB by owner, balance={newbal}')
     await message.answer(f'✅ Начислено {summ} ₽ юзеру {target}. Новый баланс: {newbal} ₽')
     try:
         await bot_inst.send_message(int(target), f'💰 Овнер начислил тебе {summ} ₽ на баланс шопа. Доступно: {newbal} ₽. Покупай: /shop')
@@ -2003,6 +2016,7 @@ async def on_other(message: Message):
                     payload=f'topup:{uid}:{summ}',
                     currency='XTR',
                     prices=[LabeledPrice(label='Пополнение', amount=stars_amt)])
+                shop_log('TOPUP-INVOICE', uid, str(data.get('uname','')), f'{summ} RUB = {stars_amt} stars')
                 try:
                     m = await message.answer('⭐ Счёт выставлен — оплати, и баланс зачислится автоматически.')
                     remember_bot_message(message.chat.id, m.message_id)
@@ -2024,6 +2038,7 @@ async def on_other(message: Message):
             qty = int(data.get('qty') or 1)
             summ = int(data.get('sum') or 0)
             ok = await asyncio.to_thread(take_balance, uid, summ)
+            shop_log('BUY-BALANCE', uid, str(data.get('uname','')), f'{item_name} x{qty} = {summ} RUB -> ' + ('OK' if ok else 'INSUFFICIENT'))
             if not ok:
                 bal = await asyncio.to_thread(get_balance, uid)
                 try:
@@ -2076,6 +2091,7 @@ async def on_other(message: Message):
                  time.time()))
             db.commit()
             order_id = cur.lastrowid
+            shop_log('ORDER', uid, str(uname), f'#{order_id} {item_name} x{qty} = {summ} RUB ({method})')
             bump_stats(uid, summ)      # счётчик заказов юзера (серверный, не из localStorage)
             push_user_orders(uid)      # список последних заказов для вкладки в аппе
             # данные сервера из визарда: в любой заявке с полем server (услуга или бесплатная заливка)
