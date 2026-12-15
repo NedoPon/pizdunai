@@ -350,7 +350,33 @@ db.execute('''CREATE TABLE IF NOT EXISTS shop_orders(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER, uname TEXT, item_id TEXT, item_name TEXT,
     qty INTEGER, sum INTEGER, method TEXT,
+    server TEXT, ftp TEXT, nick TEXT,
     ts REAL, status TEXT DEFAULT 'new')''')
+db.execute('''CREATE TABLE IF NOT EXISTS shop_orders_old_v4(
+    id INTEGER)''')
+try:
+    cols = [r[1] for r in db.execute('PRAGMA table_info(shop_orders)').fetchall()]
+    if 'server' not in cols:
+        # миграция старой таблицы без полей визарда
+        db.execute('DROP TABLE shop_orders_old_v4')
+        db.execute('ALTER TABLE shop_orders RENAME TO shop_orders_old_v4')
+        db.execute('''CREATE TABLE shop_orders(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER, uname TEXT, item_id TEXT, item_name TEXT,
+            qty INTEGER, sum INTEGER, method TEXT,
+            server TEXT, ftp TEXT, nick TEXT,
+            ts REAL, status TEXT DEFAULT 'new')''')
+        db.execute('''INSERT INTO shop_orders(id, user_id, uname, item_id, item_name, qty, sum, method, ts, status)
+                      SELECT id, user_id, uname, item_id, item_name, qty, sum, method, ts, status
+                      FROM shop_orders_old_v4''')
+        db.execute('DROP TABLE shop_orders_old_v4')
+        db.commit()
+        print('[db] shop_orders migrated + server/ftp/nick', flush=True)
+    else:
+        db.execute('DROP TABLE IF EXISTS shop_orders_old_v4')
+        db.commit()
+except Exception as e:
+    print('[db] migrate exc', e, flush=True)
 db.commit()
 
 SHOP_URL = os.environ.get('SHOP_URL') or 'https://nedano-mod-emse.zai-ai.site'
@@ -1608,6 +1634,57 @@ async def on_successful_payment(message: Message):
     except Exception as e:
         print('[stars owner notify]', repr(e)[:120], flush=True)
 
+def trigger_amx_deploy(order_id):
+    """Запуск deploy-воркфлоу: бот-раннер сам зальёт .amx клиенту по FTP (овнеру делать нечего).
+    Данные заказа (ftp/server/nick/user_id) пишем в release-asset deploy_order.json — воркфлоу их заберёт."""
+    try:
+        row = db.execute('SELECT user_id, server, ftp, nick, item_id, item_name FROM shop_orders WHERE id=?',
+                         (order_id,)).fetchone()
+        if not row:
+            return False
+        payload = {
+            'order_id': order_id,
+            'user_id': row[0], 'server': row[1], 'ftp': row[2],
+            'nick': row[3], 'item_id': row[4], 'item_name': row[5],
+            'amx': AMX_BY_ITEM.get(row[4], 'nedano.amx'),
+        }
+        # статус файла заказа → release-asset (воркфлоу скачает с токеном)
+        st, rel = gh_req('GET', '/releases/tags/shopdeploy')
+        if st != 200:
+            st, rel = gh_req('POST', '/repos/NedoPon/pizdunai/releases',
+                             body={'tag_name': 'shopdeploy', 'name': 'shop deploy', 'body': 'заявки на заливку'})
+            if st not in (200, 201):
+                print('[deploy] release create err', st, flush=True)
+                return False
+        asset_id = None
+        for a in rel.get('assets', []):
+            if a['name'] == 'deploy_order.json':
+                asset_id = a['id']
+        if asset_id:
+            gh_req('DELETE', f'/releases/assets/{asset_id}')
+        data = json.dumps(payload, ensure_ascii=False).encode()
+        url = (f"https://uploads.github.com/repos/NedoPon/pizdunai/releases/"
+               f"{rel['id']}/assets?name=deploy_order.json")
+        st, d = gh_req('POST', url, body=data, ctype='application/json')
+        if st != 201:
+            print('[deploy] asset err', st, str(d)[:120], flush=True)
+            return False
+        st2, d2 = gh_req('POST', '/repos/NedoPon/pizdunai/actions/workflows/deploy_amx.yml/dispatches',
+                         body={'ref': 'main'})
+        print('[deploy] dispatch', st2, flush=True)
+        return st2 == 204
+    except Exception as e:
+        print('[deploy] exc', e, flush=True)
+        return False
+
+AMX_BY_ITEM = {
+    'mod_nezado_16': 'nezado_16.amx',
+    'mod_blr_2025': 'blackrussia_2025.amx',
+    'launcher_pro': 'nedano_launcher.amx',
+    'exclusive': 'nedano_exclusive.amx',
+    'hosting_setup': '',  # клиентский .amx — овнер докладывает файл перед ✅ (или берём последний загруженный)
+}
+
 # ---- кнопки овнера: подтвердить/отказать ----
 @dp.callback_query(F.data.startswith('shopok:'))
 async def cb_shop_ok(cb: CallbackQuery):
@@ -1617,15 +1694,28 @@ async def cb_shop_ok(cb: CallbackQuery):
     _, oid, uid = cb.data.split(':')
     await asyncio.to_thread(db.execute, "UPDATE shop_orders SET status='paid' WHERE id=?", (int(oid),))
     db.commit()
-    await cb.answer('Отмечено оплаченным')
-    try:
-        await bot_inst.send_message(int(uid), f'✅ Овнер подтвердил оплату заказа #{oid}. Напиши ему @nezadanoxz — выдаст товар.')
-    except Exception:
-        pass
-    try:
-        await cb.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+    await cb.answer('Оплачено — запускаю автозаливку')
+    # если в заказе есть FTP → овнеру делать нечего: бот сам зальёт .amx клиенту
+    row = await asyncio.to_thread(
+        lambda: db.execute('SELECT server, ftp, item_id FROM shop_orders WHERE id=?', (int(oid),)).fetchone())
+    deployed = False
+    if row and row[1]:  # ftp есть
+        deployed = await asyncio.to_thread(trigger_amx_deploy, int(oid))
+    if deployed:
+        try:
+            await cb.message.edit_reply_markup(reply_markup=None)
+            await bot_inst.send_message(OWNER_CHAT_ID, f'🚀 Автозаливка заказа #{oid} запущена (бот заливает .amx, отчёт придёт сюда).')
+        except Exception:
+            pass
+    else:
+        try:
+            await bot_inst.send_message(int(uid), f'✅ Овнер подтвердил оплату заказа #{oid}. Напиши ему @nezadanoxz — выдаст товар.')
+        except Exception:
+            pass
+        try:
+            await cb.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
 
 @dp.callback_query(F.data.startswith('shopno:'))
 async def cb_shop_no(cb: CallbackQuery):
@@ -1765,8 +1855,13 @@ async def on_other(message: Message):
                             'install': '🖥️ Заливка (услуга)', 'install_free': '✅ Заливка (в комплекте)'}.get(method, method)
             cur = await asyncio.to_thread(
                 db.execute,
-                'INSERT INTO shop_orders(user_id, uname, item_id, item_name, qty, sum, method, ts) VALUES(?,?,?,?,?,?,?,?)',
-                (uid, uname, str(data.get('item', ''))[:60], item_name, qty, summ, method, time.time()))
+                'INSERT INTO shop_orders(user_id, uname, item_id, item_name, qty, sum, method, server, ftp, nick, ts) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                (uid, uname, str(data.get('item', ''))[:60], item_name, qty, summ, method,
+                 str(data.get('server') or '')[:60],
+                 str(data.get('ftp') or '')[:300],
+                 str(data.get('nick') or '')[:60],
+                 time.time()))
             db.commit()
             order_id = cur.lastrowid
             bump_stats(uid, summ)      # счётчик заказов юзера (серверный, не из localStorage)

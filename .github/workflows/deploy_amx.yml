@@ -1,0 +1,23 @@
+name: deploy_amx
+on:
+  workflow_dispatch: {}
+concurrency:
+  group: deploy_amx
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install ftp client lib
+        run: pip install ftputil
+      - name: deploy amx to client server + notify
+        run: python -X utf8 deploy_amx.py
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          OWNER_CHAT_ID: "7982780883"
