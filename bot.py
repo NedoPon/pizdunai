@@ -1776,7 +1776,7 @@ async def cmd_addbal(message: Message):
         return await message.answer('Только овнер.')
     parts = (message.text or '').split()
     if len(parts) < 3:
-        return await message.answer('Формат: /addbal <user_id> <сумма>\nНапример: /addbal 8838130740 750')
+        return await message.answer('Формат: /addbal user_id сумма\nНапример: /addbal 8838130740 750')
     try:
         target = parts[1].lstrip('@')
         summ = int(parts[2])
