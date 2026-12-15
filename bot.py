@@ -2034,6 +2034,9 @@ async def on_other(message: Message):
                 return
             # оплата с баланса прошла: оформляем заказ овнеру (метод balance)
             try:
+                cfg_extra = ''
+                if data.get('cfg'):
+                    cfg_extra = f'\n⚙️ <b>Компиляция/настройка:</b> {str(data.get("cfg"))[:300]}'
                 cur = await asyncio.to_thread(
                     db.execute,
                     'INSERT INTO shop_orders(user_id, uname, item_id, item_name, qty, sum, method, ts) VALUES(?,?,?,?,?,?,?,?)',
@@ -2044,7 +2047,8 @@ async def on_other(message: Message):
                 push_user_orders(uid)
                 await deliver_owner(
                     f'🛒 ЗАКАЗ #{oid} — ОПЛАТА С БАЛАНСА\n{item_name} ×{qty} — {summ} ₽\n'
-                    f'От: {uname} (id {uid})\nБаланс списан автоматически. Выдай товар (или жми ✅ для автозаливки если есть ftp).',
+                    f'От: {uname} (id {uid})' + cfg_extra +
+                    f'\nБаланс списан автоматически. Выдай товар (или жми ✅ для автозаливки если есть ftp).',
                     kb=None)
                 m = await message.answer(
                     f'✅ С баланса списано {summ} ₽. Заказ #{oid} у овнеру — выдаст товар. Баланс: {get_balance(uid)} ₽')
