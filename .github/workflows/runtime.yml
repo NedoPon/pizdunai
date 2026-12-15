@@ -23,6 +23,7 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           API_KEY: ${{ secrets.API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
 
       # SELF-REVIVE: fire the next run right away so the bot never sleeps
       # (cron alone misses ticks when a previous run is still finishing).
