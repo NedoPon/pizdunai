@@ -138,6 +138,96 @@ def load_memory():
     except Exception as e:
         print('[persist] load exc', e, flush=True)
 
+# ---------------- публичный счётчик заказов (anti-накрутка) ----------------
+# JSON в release-asset: {uid: {orders: N, spent: RUB}}. Пишет ТОЛЬКО бот токеном,
+# апп читает без токена по прямой ссылке — накрутить из клиента невозможно.
+STATS_TAG = 'shopstats'
+STATS_FILE = 'shop_stats.json'
+STATS_URL_PUB = 'https://github.com/NedoPon/pizdunai/releases/download/' + STATS_TAG + '/' + STATS_FILE
+_stats_cache = None  # {uid_str: {'orders': int, 'spent': int}}
+_stats_dirty = False
+
+def load_stats():
+    global _stats_cache
+    if _stats_cache is not None:
+        return _stats_cache
+    try:
+        r = urllib.request.Request(STATS_URL_PUB, headers={'User-Agent': 'nedano'})
+        raw = urllib.request.urlopen(r, timeout=30).read()
+        _stats_cache = json.loads(raw.decode() or '{}')
+    except Exception:
+        _stats_cache = {}
+    return _stats_cache
+
+def save_stats():
+    """Перезаливаем shop_stats.json в релиз (delete+upload как memory.db)."""
+    global _stats_dirty, _stats_cache
+    if not GITHUB_TOKEN or not _stats_dirty or _stats_cache is None:
+        return
+    try:
+        st, rel = gh_req('GET', f'/releases/tags/{STATS_TAG}')
+        if st != 200:
+            # создаём релиз-контейнер
+            st, rel = gh_req('POST', '/repos/NedoPon/pizdunai/releases',
+                             body={'tag_name': STATS_TAG, 'name': 'shop stats', 'body': 'публичная статистика заказов'})
+            if st not in (200, 201):
+                print('[stats] release create err', st, flush=True)
+                return
+        asset_id = None
+        for a in rel.get('assets', []):
+            if a['name'] == STATS_FILE:
+                asset_id = a['id']
+        if asset_id:
+            gh_req('DELETE', f'/releases/assets/{asset_id}')
+        data = json.dumps(_stats_cache, ensure_ascii=False).encode()
+        url = (f'https://uploads.github.com/repos/NedoPon/pizdunai/releases/'
+               f"{rel['id']}/assets?name={STATS_FILE}")
+        st, d = gh_req('POST', url, body=data, ctype='application/json')
+        if st == 201:
+            _stats_dirty = False
+            print('[stats] saved', len(data), 'bytes', flush=True)
+        else:
+            print('[stats] save err', st, str(d)[:120], flush=True)
+    except Exception as e:
+        print('[stats] save exc', e, flush=True)
+
+def bump_stats(uid, summ):
+    """+1 заказ и +сумма юзеру (вызывается при РЕАЛЬНОМ заказе через бота)."""
+    global _stats_dirty
+    try:
+        st = load_stats()
+        key = str(uid)
+        cur = st.get(key) or {'orders': 0, 'spent': 0}
+        cur['orders'] = int(cur.get('orders', 0)) + 1
+        cur['spent'] = int(cur.get('spent', 0)) + int(summ or 0)
+        st[key] = cur
+        _stats_cache = st
+        _stats_dirty = True
+    except Exception as e:
+        print('[stats] bump exc', e, flush=True)
+
+def push_user_orders(uid):
+    """Дублируем последние заказы юзера в публичный JSON (для вкладки «Мои заказы» в аппе).
+    Пишем только безобидные поля: товар, кол-во, сумма, статус, время. Доступы FTP/MySQL НЕ попадают."""
+    global _stats_dirty
+    try:
+        st = load_stats()
+        key = str(uid)
+        cur = st.get(key) or {'orders': 0, 'spent': 0}
+        rows = db.execute(
+            'SELECT item_name, qty, sum, method, status, ts FROM shop_orders '
+            'WHERE user_id=? ORDER BY id DESC LIMIT 10', (uid,)).fetchall()
+        cur['last'] = [
+            {'n': r[0][:60], 'q': r[1], 's': r[2], 'm': r[3], 'st': r[4], 't': int(r[5])}
+            for r in rows
+        ]
+        st[key] = cur
+        _stats_cache = st
+        _stats_dirty = True
+        save_stats()  # сразу, чтобы клиент увидел при переоткрытии
+    except Exception as e:
+        print('[stats] push orders exc', e, flush=True)
+
 # ---------------- whisper (ленивая загрузка) ----------------
 _whisper_model = None
 
@@ -1679,6 +1769,8 @@ async def on_other(message: Message):
                 (uid, uname, str(data.get('item', ''))[:60], item_name, qty, summ, method, time.time()))
             db.commit()
             order_id = cur.lastrowid
+            bump_stats(uid, summ)      # счётчик заказов юзера (серверный, не из localStorage)
+            push_user_orders(uid)      # список последних заказов для вкладки в аппе
             # данные сервера из визарда: в любой заявке с полем server (услуга или бесплатная заливка)
             install_extra = ''
             if data.get('server'):
@@ -1738,10 +1830,11 @@ async def on_other(message: Message):
     await reply_with_brain(message, '[прислал что-то непонятное]')  # внутри remember
 
 async def periodic_save():
-    """Периодический дамп памяти (страховка между фактами)."""
+    """Периодический дамп памяти (страховка между фактами) + статистики заказов."""
     while True:
         await asyncio.sleep(600)
         await asyncio.to_thread(save_memory)
+        await asyncio.to_thread(save_stats)
 
 async def main():
     global bot_inst
