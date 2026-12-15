@@ -1615,7 +1615,7 @@ async def main():
     global bot_inst
     load_memory()
     bot_inst = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    me = await bot.get_me()
+    me = await bot_inst.get_me()
     global BOT_USERNAME, BOT_ID
     BOT_USERNAME = (me.username or BOT_USERNAME).lower()
     BOT_ID = me.id
