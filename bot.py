@@ -197,7 +197,7 @@ def bump_stats(uid, summ):
     try:
         st = load_stats()
         key = str(uid)
-        cur = st.get(key) or {'orders': 0, 'spent': 0}
+        cur = st.get(key) or {'orders': 0, 'spent': 0, 'balance': 0}
         cur['orders'] = int(cur.get('orders', 0)) + 1
         cur['spent'] = int(cur.get('spent', 0)) + int(summ or 0)
         st[key] = cur
@@ -205,6 +205,50 @@ def bump_stats(uid, summ):
         _stats_dirty = True
     except Exception as e:
         print('[stats] bump exc', e, flush=True)
+
+def add_balance(uid, summ):
+    """Начисление на баланс юзера (Stars-инвойс / пополнение у овнера / NFT)."""
+    global _stats_dirty
+    try:
+        st = load_stats()
+        key = str(uid)
+        cur = st.get(key) or {'orders': 0, 'spent': 0, 'balance': 0}
+        cur['balance'] = int(cur.get('balance', 0)) + int(summ)
+        st[key] = cur
+        _stats_cache = st
+        _stats_dirty = True
+        save_stats()
+        return cur['balance']
+    except Exception as e:
+        print('[stats] addbal exc', e, flush=True)
+        return None
+
+def take_balance(uid, summ):
+    """Списание с баланса при покупке. True = хватило и списано."""
+    global _stats_dirty
+    try:
+        st = load_stats()
+        key = str(uid)
+        cur = st.get(key) or {'orders': 0, 'spent': 0, 'balance': 0}
+        if int(cur.get('balance', 0)) < int(summ):
+            return False
+        cur['balance'] = int(cur['balance']) - int(summ)
+        st[key] = cur
+        _stats_cache = st
+        _stats_dirty = True
+        save_stats()
+        return True
+    except Exception as e:
+        print('[stats] takebal exc', e, flush=True)
+        return False
+
+def get_balance(uid):
+    try:
+        st = load_stats()
+        cur = st.get(str(uid)) or {}
+        return int(cur.get('balance', 0))
+    except Exception:
+        return 0
 
 def push_user_orders(uid):
     """Дублируем последние заказы юзера в публичный JSON (для вкладки «Мои заказы» в аппе).
@@ -1647,6 +1691,17 @@ async def on_pre_checkout(pcq):
 async def on_successful_payment(message: Message):
     sp = message.successful_payment
     payload = str(sp.invoice_payload or '')
+    # пополнение баланса Stars: зачисляем на баланс юзера
+    if payload.startswith('topup:'):
+        try:
+            _, uid, summ = payload.split(':')
+            newbal = await asyncio.to_thread(add_balance, int(uid), int(summ))
+            m = await message.reply(f'✅ Баланс пополнен на {summ} ₽. Доступно: {newbal} ₽.\nОткрой /shop — покупай!')
+            remember_bot_message(message.chat.id, m.message_id)
+            await deliver_owner(f'⭐ ПОПОЛНЕНИЕ БАЛАНСА: {summ} ₽ звёздами от @{message.from_user.username or message.from_user.id} (id {uid}).')
+        except Exception as e:
+            print('[topup paid]', repr(e)[:150], flush=True)
+        return
     oid = payload.split(':')[1] if ':' in payload else ''
     if oid:
         await asyncio.to_thread(
@@ -1668,6 +1723,49 @@ async def on_successful_payment(message: Message):
         f'⭐ ОПЛАТА STARS ЗАКАЗ #{oid}\n{sp.total_amount} звёзд от '
         f'@{message.from_user.username or message.from_user.id} (id {message.from_user.id})\n'
         f'Выдай товар.')
+
+@dp.message(Command('addbal'))
+async def cmd_addbal(message: Message):
+    """Овнер начисляет баланс юзеру: /addbal <user_id|@username> <сумма>"""
+    uname = (message.from_user.username or '').lower() if message.from_user else ''
+    if uname not in OWNER_USERNAMES:
+        return await message.answer('Только овнер.')
+    parts = (message.text or '').split()
+    if len(parts) < 3:
+        return await message.answer('Формат: /addbal <user_id> <сумма>\nНапример: /addbal 8838130740 750')
+    try:
+        target = parts[1].lstrip('@')
+        summ = int(parts[2])
+    except ValueError:
+        return await message.answer('Сумма числом, например: /addbal 8838130740 750')
+    # если передали @username — ищем user_id в members/shop_orders/history по юзернейму
+    if not target.isdigit():
+        row = db.execute("SELECT user_id FROM members WHERE username=? ORDER BY last_seen DESC LIMIT 1", (target,)).fetchone()
+        if not row:
+            row = db.execute("SELECT user_id FROM shop_orders WHERE uname=? ORDER BY id DESC LIMIT 1", ('@'+target,)).fetchone()
+        if not row:
+            return await message.answer(f'Не нашёл user_id для @{target}. Пусть напишет боту, потом повтори.')
+        target = str(row[0])
+    newbal = await asyncio.to_thread(add_balance, int(target), summ)
+    await message.answer(f'✅ Начислено {summ} ₽ юзеру {target}. Новый баланс: {newbal} ₽')
+    try:
+        await bot_inst.send_message(int(target), f'💰 Овнер начислил тебе {summ} ₽ на баланс шопа. Доступно: {newbal} ₽. Покупай: /shop')
+    except Exception:
+        pass
+
+@dp.message(Command('topup'))
+async def cmd_topup(message: Message):
+    """Инструкция пополнения + живой баланс."""
+    bal = await asyncio.to_thread(get_balance, message.from_user.id)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text='🛒 Открыть шоп', web_app=WebAppInfo(url=SHOP_URL))
+    ]])
+    await message.answer(
+        f'💳 Твой баланс: <b>{bal} ₽</b>\n\n'
+        '⭐ <b>Stars</b> — прямо в шопе: кнопка «Пополнить баланс и купить» → Stars → бот выставит счёт, зачисление автоматом.\n'
+        '🏦 <b>Рубли СБП</b> — напиши овнеру @nezadanoxz, он выдаст реквизиты лично и начислит.\n'
+        '🎁 <b>NFT-подарок</b> — кинь NFT на юзку овнера @nezadanoxz, он начислит стоимость.',
+        reply_markup=kb)
 
 def trigger_amx_deploy(order_id):
     """Запуск deploy-воркфлоу: бот-раннер сам зальёт .amx клиенту по FTP (овнеру делать нечего).
@@ -1891,6 +1989,69 @@ async def on_other(message: Message):
             data = json.loads(wad.data or '{}')
         except Exception:
             data = {}
+        # ---- пополнение Stars-инвойсом: бот выставляет счёт на сумму, зачисление в successful_payment ----
+        if data.get('type') == 'topup':
+            uid = message.from_user.id if message.from_user else 0
+            summ = int(data.get('sum') or 0)
+            stars_amt = max(1, round(summ * STARS_PER_RUB))
+            try:
+                from aiogram.types import LabeledPrice
+                await bot_inst.send_invoice(
+                    chat_id=message.chat.id,
+                    title=f'Пополнение баланса {summ} ₽',
+                    description=f'NeDano Studio: +{summ} ₽ на баланс шопа',
+                    payload=f'topup:{uid}:{summ}',
+                    currency='XTR',
+                    prices=[LabeledPrice(label='Пополнение', amount=stars_amt)])
+                try:
+                    m = await message.answer('⭐ Счёт выставлен — оплати, и баланс зачислится автоматически.')
+                    remember_bot_message(message.chat.id, m.message_id)
+                except Exception:
+                    pass
+            except Exception as e:
+                print('[topup invoice]', repr(e)[:150], flush=True)
+                try:
+                    m = await message.answer('⚠️ Не получилось выставить счёт. Напиши овнеру @nezadanoxz — пополним вручную.')
+                    remember_bot_message(message.chat.id, m.message_id)
+                except Exception:
+                    pass
+            return
+        # ---- покупка с баланса: списание сервером, затем обычный заказ овнеру ----
+        if data.get('type') == 'buy':
+            uid = message.from_user.id if message.from_user else 0
+            uname = (('@' + message.from_user.username) if message.from_user and message.from_user.username else 'без юзернейма')
+            item_name = str(data.get('name', 'товар'))[:100]
+            qty = int(data.get('qty') or 1)
+            summ = int(data.get('sum') or 0)
+            ok = await asyncio.to_thread(take_balance, uid, summ)
+            if not ok:
+                bal = await asyncio.to_thread(get_balance, uid)
+                try:
+                    m = await message.answer(f'❌ На балансе {bal} ₽ — не хватает {summ - bal} ₽. Пополни: /shop → Пополнить.')
+                    remember_bot_message(message.chat.id, m.message_id)
+                except Exception:
+                    pass
+                return
+            # оплата с баланса прошла: оформляем заказ овнеру (метод balance)
+            try:
+                cur = await asyncio.to_thread(
+                    db.execute,
+                    'INSERT INTO shop_orders(user_id, uname, item_id, item_name, qty, sum, method, ts) VALUES(?,?,?,?,?,?,?,?)',
+                    (uid, uname, str(data.get('item', ''))[:60], item_name, qty, summ, 'balance', time.time()))
+                db.commit()
+                oid = cur.lastrowid
+                bump_stats(uid, summ)
+                push_user_orders(uid)
+                await deliver_owner(
+                    f'🛒 ЗАКАЗ #{oid} — ОПЛАТА С БАЛАНСА\n{item_name} ×{qty} — {summ} ₽\n'
+                    f'От: {uname} (id {uid})\nБаланс списан автоматически. Выдай товар (или жми ✅ для автозаливки если есть ftp).',
+                    kb=None)
+                m = await message.answer(
+                    f'✅ С баланса списано {summ} ₽. Заказ #{oid} у овнеру — выдаст товар. Баланс: {get_balance(uid)} ₽')
+                remember_bot_message(message.chat.id, m.message_id)
+            except Exception as e:
+                print('[buy balance]', repr(e)[:150], flush=True)
+            return
         if data.get('type') == 'order':
             uid = message.from_user.id if message.from_user else 0
             uname = data.get('uname') or (('@' + message.from_user.username) if message.from_user and message.from_user.username else 'без юзернейма')
