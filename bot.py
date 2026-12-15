@@ -441,6 +441,28 @@ except Exception as e:
     print('[db] migrate exc', e, flush=True)
 db.commit()
 
+def ensure_shop_schema():
+    """Пересоздать таблицы шопа, если скачанный memory.db их не содержит (старый дамп).
+    Вызывается ПОСЛЕ load_memory() — схема модуля могла быть перезаписана."""
+    try:
+        db.execute('''CREATE TABLE IF NOT EXISTS shop_orders(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER, uname TEXT, item_id TEXT, item_name TEXT,
+            qty INTEGER, sum INTEGER, method TEXT,
+            server TEXT, ftp TEXT, nick TEXT,
+            ts REAL, status TEXT DEFAULT 'new')''')
+        cols = [r[1] for r in db.execute('PRAGMA table_info(shop_orders)').fetchall()]
+        if 'server' not in cols:
+            db.execute("ALTER TABLE shop_orders ADD COLUMN server TEXT DEFAULT ''")
+            db.execute("ALTER TABLE shop_orders ADD COLUMN ftp TEXT DEFAULT ''")
+            db.execute("ALTER TABLE shop_orders ADD COLUMN nick TEXT DEFAULT ''")
+            print('[db] ensure: added server/ftp/nick columns', flush=True)
+        db.commit()
+        print('[db] ensure_shop_schema OK, shop_orders rows:',
+              db.execute('SELECT COUNT(*) FROM shop_orders').fetchone()[0], flush=True)
+    except Exception as e:
+        print('[db] ensure exc', e, flush=True)
+
 SHOP_URL = os.environ.get('SHOP_URL') or 'https://nedano-mod-emse.zai-ai.site'
 OWNER_CHAT_ID = int(os.environ.get('OWNER_CHAT_ID') or 7982780883)  # личка овнера @nezadanoxz (автофикс ниже)
 bot_inst = None  # заполняется в main()
@@ -2197,6 +2219,7 @@ async def periodic_save():
 async def main():
     global bot_inst
     load_memory()
+    ensure_shop_schema()   # load_memory перезаписал файл старым дампом — восстанавливаем таблицы шопа
     bot_inst = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     me = await bot_inst.get_me()
     global BOT_USERNAME, BOT_ID
