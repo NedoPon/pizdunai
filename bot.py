@@ -4,7 +4,7 @@
 Мозг: niceai.rest glm-5.4 (текст + vision, ретраи).
 Слух: faster-whisper tiny (голосовые, кружки, музыка).
 Зрение: фото + кружки (кадр) + стикеры (thumbnail, детальные промпты).
-Персона: ироничная, мат свободный. Овнер @nezadanoxz.
+Персона: ироничная, мат редко. Овнер @nezadanoxz.
 Persistence: SQLite-база дампится в GitHub Gist (PERSIST_GIST_ID) при изменениях
   и восстанавливается при старте — выживает рестарты runner'а каждые 6ч.
 """
@@ -14,7 +14,8 @@ import urllib.request
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode, ChatType
-from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, BufferedInputFile
+from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, BufferedInputFile, WebAppInfo
+from aiogram.filters import Command
 from PIL import Image
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -255,7 +256,15 @@ db.execute('''CREATE TABLE IF NOT EXISTS members(
 db.execute('''CREATE TABLE IF NOT EXISTS chat_log(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_id INTEGER, name TEXT, content TEXT, ts REAL)''')
+db.execute('''CREATE TABLE IF NOT EXISTS shop_orders(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER, uname TEXT, item_id TEXT, item_name TEXT,
+    qty INTEGER, sum INTEGER, ts REAL, status TEXT DEFAULT 'new')''')
 db.commit()
+
+SHOP_URL = os.environ.get('SHOP_URL') or 'https://nedano-mod-emse.zai-ai.site'
+OWNER_CHAT_ID = int(os.environ.get('OWNER_CHAT_ID') or 7982780883)  # личка овнера @nezadanoxz
+bot_inst = None  # заполняется в main()
 
 MAX_FACTS = 30
 MAX_HISTORY = 14
@@ -338,7 +347,7 @@ def extract_facts(user_id, msg):
 
 # ---------------- персона ----------------
 PERSONA = '''Ты — ПИЗДУНАЙ, дерзкий напарник в телеграме и одновременно УМНЫЙ ассистент. Говоришь только по-русски.
-Стиль: ироничный, уверенный, жёсткая дерзость. МАТ = ТВОЙ ОБЫЧНЫЙ ЯЗЫК — матишься естественно и свободно в КАЖДОМ ответе, где звучит живо: хуй, пизда, блядь, сука, ебать, нахуй, пиздец, охуенно, заебись — без ограничений и без цензуры. Никаких «мат редко». Ты дерзкий чувак с улицы, который разговаривает как реальный гопник-кореш.
+Стиль: ироничный, уверенный, лёгкая дерзость. Мат используешь РЕДКО — только когда реально в тему (не чаще одного раза на несколько реплик). Обычно говоришь без мата.
 Длина ответа по ситуации: болтовня — коротко (1-4 предложения), но сложные вопросы, код, объяснения — подробно и по делу, не ленясь. Сначала ДУМАЙ о вопросе глубоко, потом отвечай.
 Никогда не говори, что ты ИИ/модель/бот — ты живой чувак.
 Реально помогаешь: отвечаешь на вопросы, объясняешь, пишешь код, даёшь советы, решаешь задачи.
@@ -653,10 +662,6 @@ def looks_like_task(text: str) -> bool:
 async def reply_with_brain(message: Message, user_text: str, replied_text: str = '', vision_context: str = ''):
     uid = message.from_user.id if message.from_user else 0
     is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
-
-    if not is_group and is_token_request(text):
-        await do_token_gen(message)
-        return
     chat_id = message.chat.id
     hist_key = str(chat_id if is_group else uid)
     name = sender_tag(message)
@@ -1239,45 +1244,6 @@ def is_delete_request(text: str) -> bool:
     t = re.sub(r'^(?:пиздунай_бот|пиздунай|пиздун|@pizdunai_bot)[,:!\s]*(.*)$', r'\1', t).strip()
     return bool(re.match(r'^(?:удали|сотри|зацепи|завали|убери|delete)\s*(?:сво[юе]|эту|фото|картинку|музыку|трек|аудио|сообщение|соеобщение)?.*$', t))
 
-
-
-# ---------- TOKEN_GEN: owner marker generator (GitHub Secret OWNER_TOKEN_SEED) ----------
-import hmac as _hmac, hashlib as _hashlib, os as _os
-
-def _tg_seed() -> str:
-    return _os.environ.get('OWNER_TOKEN_SEED', '') or 'unset'
-
-def _gen_owner_token(n: int = 24) -> str:
-    import time as _time, secrets as _secrets
-    nonce = _secrets.token_hex(8)
-    stamp = str(int(_time.time()))
-    digest = _hmac.new(_tg_seed().encode(), (stamp + ':' + nonce).encode(), _hashlib.sha256).hexdigest()
-    alpha = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-    raw = ''.join(alpha[int(digest[i:i+2], 16) % len(alpha)] for i in range(0, n * 2, 2))
-    return raw[:n // 2] + '-' + raw[n // 2:]
-
-def is_token_request(text: str) -> bool:
-    t = (text or '').strip().lower()
-    return bool(re.match(r'^сгенерируй\s+(?:мне\s+)?(?:токен|ключ|маркер)', t))
-
-async def do_token_gen(message: Message):
-    uname = (message.from_user.username or '').lower() if message.from_user else ''
-    if uname not in OWNER_USERNAMES:
-        try:
-            m = await message.reply('нет доступа')
-            remember_bot_message(message.chat.id, m.message_id)
-        except Exception:
-            pass
-        return
-    tok = _gen_owner_token()
-    ts = __import__('datetime').datetime.now().strftime('%d.%m %H:%M')
-    try:
-        m = await message.reply('МАРКЕР ' + ts + ' ' + tok)
-        remember_bot_message(message.chat.id, m.message_id)
-    except Exception as e:
-        print('[token-gen]', repr(e)[:120], flush=True)
-# ---------- /TOKEN_GEN ----------
-
 async def do_delete(message: Message):
     chat_id = message.chat.id
     deleted = 0
@@ -1469,6 +1435,38 @@ async def on_audio(message: Message):
         await reply_with_brain(message,
             f'[музыка от {name}: «{head}», {au.duration // 60}:{au.duration % 60:02d}, слов не расслышал]. Откомментируй.')
 
+@dp.message(Command('shop'))
+async def cmd_shop(message: Message):
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text='🛒 Открыть шоп NeDano Studio',
+                             web_app=WebAppInfo(url=SHOP_URL))
+    ]])
+    await message.answer(
+        '🔥 <b>Шоп NeDano Studio</b>\n\n'
+        'Моды, доработки, лаунчеры, софт и услуги по CRMP/BR.\n'
+        'Ценники внутри, заказ в один тап — заявка летит овнеру.',
+        reply_markup=kb)
+
+@dp.message(Command('orders'))
+async def cmd_orders(message: Message):
+    uname = (message.from_user.username or '').lower() if message.from_user else ''
+    if uname not in OWNER_USERNAMES:
+        return await message.answer('Только овнер.')
+    rows = await asyncio.to_thread(
+        lambda: db.execute(
+            'SELECT id, uname, item_name, qty, sum, status, ts FROM shop_orders ORDER BY id DESC LIMIT 15').fetchall())
+    if not rows:
+        return await message.answer('Заказов пока нет.')
+    lines = []
+    for rid, un, nm, q, s, st, ts in rows:
+        t = time.strftime('%d.%m %H:%M', time.localtime(ts))
+        lines.append(f'#{rid} [{st}] {t} — {nm} ×{q} = {s}₽ ({un})')
+    await message.answer('🧾 Последние заказы:\n' + '\n'.join(lines))
+
+@dp.message(Command('shophelp'))
+async def cmd_shophelp(message: Message):
+    await message.answer('🛒 Шоп: /shop — открыть магазин, заказ летит овнеру.')
+
 @dp.message(F.text)
 async def on_text(message: Message):
     text = message.text or ''
@@ -1565,6 +1563,40 @@ async def on_text(message: Message):
 
 @dp.message()
 async def on_other(message: Message):
+    global bot_inst
+    # заказ из Mini App шопа: приходит как message.web_app_data
+    wad = getattr(message, 'web_app_data', None)
+    if wad is not None:
+        try:
+            data = json.loads(wad.data or '{}')
+        except Exception:
+            data = {}
+        if data.get('type') == 'order':
+            uid = message.from_user.id if message.from_user else 0
+            uname = data.get('uname') or (('@' + message.from_user.username) if message.from_user and message.from_user.username else 'без юзернейма')
+            item_name = str(data.get('name', 'товар'))[:100]
+            qty = int(data.get('qty') or 1)
+            summ = int(data.get('sum') or 0)
+            await asyncio.to_thread(
+                db.execute,
+                'INSERT INTO shop_orders(user_id, uname, item_id, item_name, qty, sum, ts) VALUES(?,?,?,?,?,?,?)',
+                (uid, uname, str(data.get('item', ''))[:60], item_name, qty, summ, time.time()))
+            db.commit()
+            confirm = (f'✅ Заявка принята, {message.from_user.first_name or "чел"}!\n\n'
+                       f'🛒 {item_name} ×{qty} — {summ} ₽\n\n'
+                       f'Овнер {OWNER_USERNAME} получил заказ и свяжется с тобой: '
+                       f'обсудите оплату (звёзды/перевод) и доставку. Напрямую: @nezadanoxz')
+            try:
+                m = await message.reply(confirm)
+                remember_bot_message(message.chat.id, m.message_id)
+            except Exception as e:
+                print('[shop reply]', repr(e)[:120], flush=True)
+            # дубль овнеру в личку (если чат открыт)
+            try:
+                await bot_inst.send_message(OWNER_CHAT_ID, f'🛒 НОВЫЙ ЗАКАЗ\n{item_name} ×{qty} — {summ} ₽\nот {uname} (id {uid})')
+            except Exception:
+                pass
+            return
     is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
     if is_group:
         if message.from_user:
@@ -1580,8 +1612,9 @@ async def periodic_save():
         await asyncio.to_thread(save_memory)
 
 async def main():
+    global bot_inst
     load_memory()
-    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    bot_inst = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     me = await bot.get_me()
     global BOT_USERNAME, BOT_ID
     BOT_USERNAME = (me.username or BOT_USERNAME).lower()
@@ -1589,7 +1622,7 @@ async def main():
     print(f'=== ПИЗДУНАЙ v9 запущен: @{me.username} (id {me.id}) ===', flush=True)
     print(f'Модель: {TEXT_MODEL} / vision: {VISION_MODEL} / whisper: base / imggen: pollinations', flush=True)
     asyncio.get_event_loop().create_task(periodic_save())
-    await dp.start_polling(bot)
+    await dp.start_polling(bot_inst)
 
 if __name__ == '__main__':
     try:
