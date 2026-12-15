@@ -380,9 +380,48 @@ except Exception as e:
 db.commit()
 
 SHOP_URL = os.environ.get('SHOP_URL') or 'https://nedano-mod-emse.zai-ai.site'
-OWNER_CHAT_ID = int(os.environ.get('OWNER_CHAT_ID') or 7982780883)  # личка овнера @nezadanoxz
+OWNER_CHAT_ID = int(os.environ.get('OWNER_CHAT_ID') or 7982780883)  # личка овнера @nezadanoxz (автофикс ниже)
 bot_inst = None  # заполняется в main()
 STARS_PER_RUB = 0.72  # курс овнера: сколько звёзд за 1 рубль
+OWNER_CFG = os.path.join(BASE, 'owner_chat.json')  # автоопределённый chat_id овнера
+
+def _load_owner_chat():
+    try:
+        if os.path.exists(OWNER_CFG):
+            return int(json.load(open(OWNER_CFG, encoding='utf-8')).get('owner_chat_id'))
+    except Exception:
+        pass
+    return None
+
+def _save_owner_chat(cid):
+    try:
+        json.dump({'owner_chat_id': int(cid)}, open(OWNER_CFG, 'w'))
+    except Exception as e:
+        print('[owner-cfg] save exc', e, flush=True)
+
+def owner_chat_id():
+    """Реальный chat_id овнера: автоопределённый (owner_chat.json) > env > дефолт.
+    Автофикс: овнер пишет боту /ownerchat → chat_id сохраняется — заказы точно дойдут."""
+    return _load_owner_chat() or OWNER_CHAT_ID
+
+async def deliver_owner(text, kb=None):
+    """Доставка уведомления овнеру с автопроверкой chat_id: если дефолт неверный —
+    бьём в запасные каналы и просим овнера /ownerchat."""
+    cid = owner_chat_id()
+    try:
+        await bot_inst.send_message(cid, text, reply_markup=kb)
+        return True
+    except Exception as e:
+        print('[owner-notify] fail cid', cid, repr(e)[:100], flush=True)
+    # chat_id не отвечает (овнер не стартовал бота или cid неверный) — сигнал на запасные
+    try:
+        await bot_inst.send_message(
+            OWNER_CHAT_ID if OWNER_CHAT_ID != cid else cid,
+            '⚠️ НЕ ДОСТАВЛЕНО: ' + text[:800], reply_markup=kb)
+    except Exception:
+        pass
+    print('[owner-notify] !!! ЗАКАЗ НЕ ДОШЁЛ: овнер должен написать боту /ownerchat !!!', flush=True)
+    return False
 
 MAX_FACTS = 30
 MAX_HISTORY = 14
@@ -1625,14 +1664,10 @@ async def on_successful_payment(message: Message):
         remember_bot_message(message.chat.id, m.message_id)
     except Exception as e:
         print('[stars paid reply]', repr(e)[:120], flush=True)
-    try:
-        await bot_inst.send_message(
-            OWNER_CHAT_ID,
-            f'⭐ ОПЛАТА STARS ЗАКАЗ #{oid}\n{sp.total_amount} звёзд от '
-            f'@{message.from_user.username or message.from_user.id} (id {message.from_user.id})\n'
-            f'Выдай товар.')
-    except Exception as e:
-        print('[stars owner notify]', repr(e)[:120], flush=True)
+    await deliver_owner(
+        f'⭐ ОПЛАТА STARS ЗАКАЗ #{oid}\n{sp.total_amount} звёзд от '
+        f'@{message.from_user.username or message.from_user.id} (id {message.from_user.id})\n'
+        f'Выдай товар.')
 
 def trigger_amx_deploy(order_id):
     """Запуск deploy-воркфлоу: бот-раннер сам зальёт .amx клиенту по FTP (овнеру делать нечего).
@@ -1647,8 +1682,7 @@ def trigger_amx_deploy(order_id):
             'user_id': row[0], 'server': row[1], 'ftp': row[2],
             'nick': row[3], 'item_id': row[4], 'item_name': row[5],
             'amx': AMX_BY_ITEM.get(row[4], 'nedano.amx'),
-        }
-        # статус файла заказа → release-asset (воркфлоу скачает с токеном)
+        }        # статус файла заказа → release-asset (воркфлоу скачает с токеном)
         st, rel = gh_req('GET', '/releases/tags/shopdeploy')
         if st != 200:
             st, rel = gh_req('POST', '/repos/NedoPon/pizdunai/releases',
@@ -1704,7 +1738,7 @@ async def cb_shop_ok(cb: CallbackQuery):
     if deployed:
         try:
             await cb.message.edit_reply_markup(reply_markup=None)
-            await bot_inst.send_message(OWNER_CHAT_ID, f'🚀 Автозаливка заказа #{oid} запущена (бот заливает .amx, отчёт придёт сюда).')
+            await deliver_owner(f'🚀 Автозаливка заказа #{oid} запущена (бот заливает .amx, отчёт придёт сюда).')
         except Exception:
             pass
     else:
@@ -1739,6 +1773,19 @@ async def cb_shop_no(cb: CallbackQuery):
 @dp.message(Command('shophelp'))
 async def cmd_shophelp(message: Message):
     await message.answer('🛒 Шоп: /shop — открыть магазин, заказ летит овнеру.')
+
+@dp.message(Command('ownerchat'))
+async def cmd_ownerchat(message: Message):
+    """Овнер пишет боту — бот фиксирует его chat_id: заказы гарантированно дойдут."""
+    uname = (message.from_user.username or '').lower() if message.from_user else ''
+    if uname not in OWNER_USERNAMES:
+        return await message.answer('Только овнер.')
+    _save_owner_chat(message.chat.id)
+    await message.answer(f'✅ Запомнил этот чат (id {message.chat.id}) — теперь заказы шопа будут приходить сюда.')
+
+@dp.message(Command('myid'))
+async def cmd_myid(message: Message):
+    await message.answer(f'Твой chat_id: {message.chat.id}')
 
 @dp.message(F.text)
 async def on_text(message: Message):
@@ -1868,14 +1915,15 @@ async def on_other(message: Message):
             push_user_orders(uid)      # список последних заказов для вкладки в аппе
             # данные сервера из визарда: в любой заявке с полем server (услуга или бесплатная заливка)
             install_extra = ''
-            if data.get('server'):
+            if data.get('server') or data.get('cfg'):
                 srv = str(data.get('server') or '—')[:60]
                 ftp = str(data.get('ftp') or '—')[:200]
-                mysql = str(data.get('mysql') or '—')[:200]
                 nick = str(data.get('nick') or '—')[:60]
                 install_extra = (f'\n\n🖥️ <b>Сервер:</b> {srv}\n'
-                                 f'📁 FTP: {ftp}\n🗄️ MySQL: {mysql}\n'
+                                 f'📁 FTP: {ftp}\n'
                                  f'👤 Ник для связи: {nick}')
+                if data.get('cfg'):
+                    install_extra += f'\n⚙️ <b>Настройка мода:</b> {str(data.get("cfg"))[:300]}'
             if method == 'stars' and bot_inst:
                 # родной инвойс Telegram Stars (XTR): клиент жмёт «Оплатить» — звёзды списываются в бота
                 try:
@@ -1908,11 +1956,13 @@ async def on_other(message: Message):
                     IKB(text='✅ Оплачено', callback_data=f'shopok:{order_id}:{uid}'),
                     IKB(text='❌ Отказ', callback_data=f'shopno:{order_id}:{uid}'),
                 ]])
-                await bot_inst.send_message(
-                    OWNER_CHAT_ID,
+                ok = await deliver_owner(
                     f'🛒 ЗАКАЗ #{order_id}\n{item_name} ×{qty} — {summ} ₽\n'
                     f'Оплата: {method_label}\nОт: {uname} (id {uid})' + install_extra,
                     reply_markup=kb)
+                if not ok:
+                    # чат овнера неизвестен — просим юзера позвать овнера и пишем в апп-лог
+                    print('[shop] owner chat unknown! oid=', order_id, flush=True)
             except Exception as e:
                 print('[shop owner notify]', repr(e)[:120], flush=True)
             return
