@@ -1437,6 +1437,19 @@ async def on_audio(message: Message):
         await reply_with_brain(message,
             f'[музыка от {name}: «{head}», {au.duration // 60}:{au.duration % 60:02d}, слов не расслышал]. Откомментируй.')
 
+@dp.message(Command('start'))
+async def cmd_start(message: Message):
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text='🛒 Открыть шоп NeDano Studio',
+                             web_app=WebAppInfo(url=SHOP_URL))
+    ]])
+    await message.answer(
+        '🔥 <b>NeDano Studio</b> — сливы модов, доработки, готовые серверы CRMP/BR.\n\n'
+        '🛒 Шоп — кнопка ниже или в меню бота (снизу).\n'
+        '💳 Оплата: Stars (счёт от бота) / СБП в лс / NFT-подарок.\n'
+        '❓ Поддержка — вкладка 💬 в шопе или просто напиши сюда.',
+        reply_markup=kb)
+
 @dp.message(Command('shop'))
 async def cmd_shop(message: Message):
     kb = InlineKeyboardMarkup(inline_keyboard=[[
@@ -1657,14 +1670,25 @@ async def on_other(message: Message):
             item_name = str(data.get('name', 'товар'))[:100]
             qty = int(data.get('qty') or 1)
             summ = int(data.get('sum') or 0)
-            method = str(data.get('method') or 'sbp')  # sbp | stars | nft
-            method_label = {'sbp': '🏦 СБП', 'stars': '⭐ Stars', 'nft': '💎 NFT/TON'}.get(method, method)
+            method = str(data.get('method') or 'sbp')  # sbp | stars | nft | install
+            method_label = {'sbp': '🏦 СБП', 'stars': '⭐ Stars', 'nft': '🎁 NFT-подарок',
+                            'install': '🖥️ Установка на сервер'}.get(method, method)
             cur = await asyncio.to_thread(
                 db.execute,
                 'INSERT INTO shop_orders(user_id, uname, item_id, item_name, qty, sum, method, ts) VALUES(?,?,?,?,?,?,?,?)',
                 (uid, uname, str(data.get('item', ''))[:60], item_name, qty, summ, method, time.time()))
             db.commit()
             order_id = cur.lastrowid
+            # данные установки (визард): сервер/доступы/ник — только овнеру в лс
+            install_extra = ''
+            if method == 'install':
+                srv = str(data.get('server') or '—')[:60]
+                ftp = str(data.get('ftp') or '—')[:200]
+                mysql = str(data.get('mysql') or '—')[:200]
+                nick = str(data.get('nick') or '—')[:60]
+                install_extra = (f'\n\n🖥️ <b>Сервер:</b> {srv}\n'
+                                 f'📁 FTP: {ftp}\n🗄️ MySQL: {mysql}\n'
+                                 f'👤 Ник для связи: {nick}')
             if method == 'stars' and bot_inst:
                 # родной инвойс Telegram Stars (XTR): клиент жмёт «Оплатить» — звёзды списываются в бота
                 try:
@@ -1700,7 +1724,7 @@ async def on_other(message: Message):
                 await bot_inst.send_message(
                     OWNER_CHAT_ID,
                     f'🛒 ЗАКАЗ #{order_id}\n{item_name} ×{qty} — {summ} ₽\n'
-                    f'Оплата: {method_label}\nОт: {uname} (id {uid})',
+                    f'Оплата: {method_label}\nОт: {uname} (id {uid})' + install_extra,
                     reply_markup=kb)
             except Exception as e:
                 print('[shop owner notify]', repr(e)[:120], flush=True)
