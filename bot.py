@@ -1729,8 +1729,9 @@ async def cmd_shop(message: Message):
 @dp.message(Command('orders'))
 async def cmd_orders(message: Message):
     uname = (message.from_user.username or '').lower() if message.from_user else ''
+    print(f'[orders] cmd from {message.from_user.id} uname={uname!r} chat={message.chat.id}', flush=True)
     if uname not in OWNER_USERNAMES:
-        return await message.answer('Только овнер.')
+        return await message.answer(f'Только овнер (твой username: {uname or "НЕТ"}). Твой id: {message.from_user.id}')
     rows = await asyncio.to_thread(
         lambda: db.execute(
             'SELECT id, uname, item_name, qty, sum, method, status, ts FROM shop_orders ORDER BY id DESC LIMIT 15').fetchall())
@@ -1955,6 +1956,8 @@ async def cmd_myid(message: Message):
 @dp.message(F.text)
 async def on_text(message: Message):
     text = message.text or ''
+    if text.startswith('/'):
+        print(f'[cmd] chat={message.chat.id} uid={message.from_user.id if message.from_user else 0} text={text[:60]!r}', flush=True)
     name = message.from_user.first_name if message.from_user else 'чел'
     is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
 
