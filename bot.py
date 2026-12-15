@@ -259,12 +259,14 @@ db.execute('''CREATE TABLE IF NOT EXISTS chat_log(
 db.execute('''CREATE TABLE IF NOT EXISTS shop_orders(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER, uname TEXT, item_id TEXT, item_name TEXT,
-    qty INTEGER, sum INTEGER, ts REAL, status TEXT DEFAULT 'new')''')
+    qty INTEGER, sum INTEGER, method TEXT,
+    ts REAL, status TEXT DEFAULT 'new')''')
 db.commit()
 
 SHOP_URL = os.environ.get('SHOP_URL') or 'https://nedano-mod-emse.zai-ai.site'
 OWNER_CHAT_ID = int(os.environ.get('OWNER_CHAT_ID') or 7982780883)  # личка овнера @nezadanoxz
 bot_inst = None  # заполняется в main()
+STARS_PER_RUB = 0.72  # курс овнера: сколько звёзд за 1 рубль
 
 MAX_FACTS = 30
 MAX_HISTORY = 14
@@ -1454,14 +1456,92 @@ async def cmd_orders(message: Message):
         return await message.answer('Только овнер.')
     rows = await asyncio.to_thread(
         lambda: db.execute(
-            'SELECT id, uname, item_name, qty, sum, status, ts FROM shop_orders ORDER BY id DESC LIMIT 15').fetchall())
+            'SELECT id, uname, item_name, qty, sum, method, status, ts FROM shop_orders ORDER BY id DESC LIMIT 15').fetchall())
     if not rows:
         return await message.answer('Заказов пока нет.')
+    ml = {'sbp': '🏦', 'stars': '⭐', 'nft': '💎'}
+    sl = {'new': '🆕новый', 'invoice': '⭐счёт выслан', 'paid': '✅оплачен', 'deny': '❌отказ'}
     lines = []
-    for rid, un, nm, q, s, st, ts in rows:
+    for rid, un, nm, q, s, mm, st, ts in rows:
         t = time.strftime('%d.%m %H:%M', time.localtime(ts))
-        lines.append(f'#{rid} [{st}] {t} — {nm} ×{q} = {s}₽ ({un})')
+        lines.append(f'#{rid} {sl.get(st, st)} {t} — {nm} ×{q} = {s}₽ {ml.get(mm, "")} ({un})')
     await message.answer('🧾 Последние заказы:\n' + '\n'.join(lines))
+
+# ---- оплата Stars: подтверждение пре-чекаута и ловля успешного платежа ----
+@dp.pre_checkout_query()
+async def on_pre_checkout(pcq):
+    try:
+        await pcq.answer(ok=True)
+    except Exception as e:
+        print('[pre_checkout]', repr(e)[:120], flush=True)
+
+@dp.message(F.successful_payment)
+async def on_successful_payment(message: Message):
+    sp = message.successful_payment
+    payload = str(sp.invoice_payload or '')
+    oid = payload.split(':')[1] if ':' in payload else ''
+    if oid:
+        await asyncio.to_thread(
+            db.execute, "UPDATE shop_orders SET status='paid' WHERE id=?", (int(oid),))
+        db.commit()
+        await asyncio.to_thread(
+            db.execute,
+            'INSERT INTO history(key, role, content, ts) VALUES(?,?,?,?)',
+            (f'shop_uid_{message.from_user.id}', 'system', f'оплатил заказ #{oid} звёздами ({sp.total_amount} XTR)', time.time()))
+        db.commit()
+    try:
+        m = await message.reply(
+            f'⭐ Оплата получена! Заказ #{oid or "?"} оплачен.\n'
+            f'Овнер получит уведомление и свяжется с тобой для выдачи.')
+        remember_bot_message(message.chat.id, m.message_id)
+    except Exception as e:
+        print('[stars paid reply]', repr(e)[:120], flush=True)
+    try:
+        await bot_inst.send_message(
+            OWNER_CHAT_ID,
+            f'⭐ ОПЛАТА STARS ЗАКАЗ #{oid}\n{sp.total_amount} звёзд от '
+            f'@{message.from_user.username or message.from_user.id} (id {message.from_user.id})\n'
+            f'Выдай товар.')
+    except Exception as e:
+        print('[stars owner notify]', repr(e)[:120], flush=True)
+
+# ---- кнопки овнера: подтвердить/отказать ----
+@dp.callback_query(F.data.startswith('shopok:'))
+async def cb_shop_ok(cb: CallbackQuery):
+    uname = (cb.from_user.username or '').lower() if cb.from_user else ''
+    if uname not in OWNER_USERNAMES:
+        return await cb.answer('Только овнер.', show_alert=True)
+    _, oid, uid = cb.data.split(':')
+    await asyncio.to_thread(db.execute, "UPDATE shop_orders SET status='paid' WHERE id=?", (int(oid),))
+    db.commit()
+    await cb.answer('Отмечено оплаченным')
+    try:
+        await bot_inst.send_message(int(uid), f'✅ Овнер подтвердил оплату заказа #{oid}. Напиши ему @nezadanoxz — выдаст товар.')
+    except Exception:
+        pass
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+@dp.callback_query(F.data.startswith('shopno:'))
+async def cb_shop_no(cb: CallbackQuery):
+    uname = (cb.from_user.username or '').lower() if cb.from_user else ''
+    if uname not in OWNER_USERNAMES:
+        return await cb.answer('Только овнер.', show_alert=True)
+    _, oid, uid = cb.data.split(':')
+    await asyncio.to_thread(db.execute, "UPDATE shop_orders SET status='deny' WHERE id=?", (int(oid),))
+    db.commit()
+    await cb.answer('Отказ отмечен')
+    try:
+        await bot_inst.send_message(int(uid), f'❌ Оплата заказа #{oid} не найдена/отклонена. Если платил — напиши @nezadanoxz и покажи чек.')
+    except Exception:
+        pass
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
 
 @dp.message(Command('shophelp'))
 async def cmd_shophelp(message: Message):
@@ -1577,25 +1657,53 @@ async def on_other(message: Message):
             item_name = str(data.get('name', 'товар'))[:100]
             qty = int(data.get('qty') or 1)
             summ = int(data.get('sum') or 0)
-            await asyncio.to_thread(
+            method = str(data.get('method') or 'sbp')  # sbp | stars | nft
+            method_label = {'sbp': '🏦 СБП', 'stars': '⭐ Stars', 'nft': '💎 NFT/TON'}.get(method, method)
+            cur = await asyncio.to_thread(
                 db.execute,
-                'INSERT INTO shop_orders(user_id, uname, item_id, item_name, qty, sum, ts) VALUES(?,?,?,?,?,?,?)',
-                (uid, uname, str(data.get('item', ''))[:60], item_name, qty, summ, time.time()))
+                'INSERT INTO shop_orders(user_id, uname, item_id, item_name, qty, sum, method, ts) VALUES(?,?,?,?,?,?,?,?)',
+                (uid, uname, str(data.get('item', ''))[:60], item_name, qty, summ, method, time.time()))
             db.commit()
-            confirm = (f'✅ Заявка принята, {message.from_user.first_name or "чел"}!\n\n'
-                       f'🛒 {item_name} ×{qty} — {summ} ₽\n\n'
-                       f'Овнер {OWNER_USERNAME} получил заказ и свяжется с тобой: '
-                       f'обсудите оплату (звёзды/перевод) и доставку. Напрямую: @nezadanoxz')
+            order_id = cur.lastrowid
+            if method == 'stars' and bot_inst:
+                # родной инвойс Telegram Stars (XTR): клиент жмёт «Оплатить» — звёзды списываются в бота
+                try:
+                    from aiogram.types import LabeledPrice
+                    await bot_inst.send_invoice(
+                        chat_id=message.chat.id,
+                        title=item_name[:32],
+                        description=f'NeDano Studio: {item_name[:180]} ×{qty}',
+                        payload=f'shop:{order_id}',
+                        currency='XTR',
+                        prices=[LabeledPrice(label=item_name[:32], amount=max(1, round(summ * STARS_PER_RUB)))])
+                    await asyncio.to_thread(
+                        db.execute, "UPDATE shop_orders SET status='invoice' WHERE id=?", (order_id,))
+                    db.commit()
+                except Exception as e:
+                    print('[shop stars invoice]', repr(e)[:150], flush=True)
+            else:
+                confirm = (f'✅ Заявка #{order_id} принята!\n\n'
+                           f'🛒 {item_name} ×{qty} — {summ} ₽\n💳 Способ: {method_label}\n\n'
+                           f'Овнер @nezadanoxz проверит перевод и напишет тебе для выдачи товара.')
+                try:
+                    m = await message.reply(confirm)
+                    remember_bot_message(message.chat.id, m.message_id)
+                except Exception as e:
+                    print('[shop reply]', repr(e)[:120], flush=True)
+            # карточка овнеру с кнопками Подтвердить/Отказ
             try:
-                m = await message.reply(confirm)
-                remember_bot_message(message.chat.id, m.message_id)
+                from aiogram.types import InlineKeyboardMarkup as IKM, InlineKeyboardButton as IKB
+                kb = IKM(inline_keyboard=[[
+                    IKB(text='✅ Оплачено', callback_data=f'shopok:{order_id}:{uid}'),
+                    IKB(text='❌ Отказ', callback_data=f'shopno:{order_id}:{uid}'),
+                ]])
+                await bot_inst.send_message(
+                    OWNER_CHAT_ID,
+                    f'🛒 ЗАКАЗ #{order_id}\n{item_name} ×{qty} — {summ} ₽\n'
+                    f'Оплата: {method_label}\nОт: {uname} (id {uid})',
+                    reply_markup=kb)
             except Exception as e:
-                print('[shop reply]', repr(e)[:120], flush=True)
-            # дубль овнеру в личку (если чат открыт)
-            try:
-                await bot_inst.send_message(OWNER_CHAT_ID, f'🛒 НОВЫЙ ЗАКАЗ\n{item_name} ×{qty} — {summ} ₽\nот {uname} (id {uid})')
-            except Exception:
-                pass
+                print('[shop owner notify]', repr(e)[:120], flush=True)
             return
     is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
     if is_group:
