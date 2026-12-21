@@ -56,6 +56,10 @@ for a in rel.get('assets', []):
         st2, raw = gh(a['url'], accept='application/octet-stream')
         order = json.loads(raw.decode())
 print('[build_zx] order:', order, flush=True)
+SELFTEST = os.environ.get('ZX_SELFTEST') == '1'
+if not order and SELFTEST:
+    order = {'order_id': 0, 'user_id': None, 'cfg': {}}
+    print('[build_zx] SELFTEST mode: компилирую без заказа', flush=True)
 if not order:
     tg_send(OWNER_CHAT_ID, '❌ Автосборка ZX: не нашёл build_order.json в релизе shopdeploy.')
     sys.exit(1)
@@ -102,6 +106,9 @@ if not os.path.exists(amx_path):
     sys.exit(1)
 amx = open(amx_path, 'rb').read()
 print('[build_zx] compiled:', len(amx), 'bytes', flush=True)
+if SELFTEST:
+    print('[build_zx] SELFTEST OK: .amx собран, без заливки и уведомлений', flush=True)
+    sys.exit(0)
 
 # 4. заливка .amx в release shopamx
 st, rel2 = gh(f'/repos/{REPO}/releases/tags/shopamx')
