@@ -1,0 +1,21 @@
+name: build_zx
+on:
+  workflow_dispatch: {}
+concurrency:
+  group: build_zx
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: compile ZX mod and deliver
+        run: python -X utf8 build_zx.py
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          OWNER_CHAT_ID: "7982780883"
