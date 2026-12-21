@@ -13,13 +13,13 @@ BOT_TOKEN = os.environ.get('BOT_TOKEN', '')
 OWNER_CHAT_ID = os.environ.get('OWNER_CHAT_ID', '7982780883')
 REPO = 'NedoPon/pizdunai'
 
-# 0. распаковка пакета компиляции (zx_pkg.zip лежит в корне репо)
-if os.path.exists('zx_pkg.zip') and not os.path.isdir('zx_pkg/pawno'):
+# 0. распаковка пакета компиляции (zx_pkg.zip лежит в корне репо) — всегда, поверх частичных файлов
+if os.path.exists('zx_pkg.zip'):
     with zipfile.ZipFile('zx_pkg.zip') as z:
         z.extractall('.')
     print('[build_zx] zx_pkg unpacked', flush=True)
-if not os.path.exists('zx_pkg/pawno/pawncc.exe'):
-    print('[build_zx] NO zx_pkg.zip / pawncc', flush=True)
+if not os.path.exists('zx_pkg/pawno/pawncc.exe') or not os.path.exists('zx_pkg/pawno/include/a_samp.inc'):
+    print('[build_zx] NO zx_pkg.zip / pawncc / includes', flush=True)
     sys.exit(1)
 os.chmod('zx_pkg/pawno/pawncc.exe', 0o755)
 
