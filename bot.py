@@ -160,14 +160,32 @@ def load_stats():
     return _stats_cache
 
 def save_stats():
-    """Перезаливаем shop_stats.json в релиз (delete+upload как memory.db)."""
+    """Публикуем shop_stats.json в репо (ветка main) — апп читает по raw.githubusercontent
+    (CORS открыт *). Пишет только бот токеном: из клиента накрутить нельзя.
+    Release-asset оставляем запасным путём."""
     global _stats_dirty, _stats_cache
     if not GITHUB_TOKEN or not _stats_dirty or _stats_cache is None:
         return
+    data = json.dumps(_stats_cache, ensure_ascii=False).encode()
+    # 1) основной путь: файл в репо через Contents API (обновляем, если уже есть)
+    try:
+        st, cur = gh_req('GET', '/contents/shop_stats.json?ref=main')
+        sha = cur.get('sha') if st == 200 and isinstance(cur, dict) else None
+        body = {'message': 'shop stats', 'content': base64.b64encode(data).decode(), 'branch': 'main'}
+        if sha:
+            body['sha'] = sha
+        st, d = gh_req('PUT', '/contents/shop_stats.json', body=body)
+        if st in (200, 201):
+            _stats_dirty = False
+            print('[stats] published to repo', len(data), 'bytes', flush=True)
+            return
+        print('[stats] repo publish err', st, str(d)[:120], flush=True)
+    except Exception as e:
+        print('[stats] repo publish exc', e, flush=True)
+    # 2) запасной путь: release-asset
     try:
         st, rel = gh_req('GET', f'/releases/tags/{STATS_TAG}')
         if st != 200:
-            # создаём релиз-контейнер
             st, rel = gh_req('POST', '/repos/NedoPon/pizdunai/releases',
                              body={'tag_name': STATS_TAG, 'name': 'shop stats', 'body': 'публичная статистика заказов'})
             if st not in (200, 201):
@@ -179,13 +197,12 @@ def save_stats():
                 asset_id = a['id']
         if asset_id:
             gh_req('DELETE', f'/releases/assets/{asset_id}')
-        data = json.dumps(_stats_cache, ensure_ascii=False).encode()
         url = (f'https://uploads.github.com/repos/NedoPon/pizdunai/releases/'
                f"{rel['id']}/assets?name={STATS_FILE}")
         st, d = gh_req('POST', url, body=data, ctype='application/json')
         if st == 201:
             _stats_dirty = False
-            print('[stats] saved', len(data), 'bytes', flush=True)
+            print('[stats] saved to release', len(data), 'bytes', flush=True)
         else:
             print('[stats] save err', st, str(d)[:120], flush=True)
     except Exception as e:
@@ -405,7 +422,7 @@ db.execute('''CREATE TABLE IF NOT EXISTS shop_orders(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER, uname TEXT, item_id TEXT, item_name TEXT,
     qty INTEGER, sum INTEGER, method TEXT,
-    server TEXT, ftp TEXT, nick TEXT,
+    server TEXT, ftp TEXT, nick TEXT, cfg TEXT,
     ts REAL, status TEXT DEFAULT 'new')''')
 db.execute('''CREATE TABLE IF NOT EXISTS shop_orders_old_v4(
     id INTEGER)''')
@@ -449,7 +466,7 @@ def ensure_shop_schema():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER, uname TEXT, item_id TEXT, item_name TEXT,
             qty INTEGER, sum INTEGER, method TEXT,
-            server TEXT, ftp TEXT, nick TEXT,
+            server TEXT, ftp TEXT, nick TEXT, cfg TEXT,
             ts REAL, status TEXT DEFAULT 'new')''')
         cols = [r[1] for r in db.execute('PRAGMA table_info(shop_orders)').fetchall()]
         if 'server' not in cols:
@@ -457,6 +474,9 @@ def ensure_shop_schema():
             db.execute("ALTER TABLE shop_orders ADD COLUMN ftp TEXT DEFAULT ''")
             db.execute("ALTER TABLE shop_orders ADD COLUMN nick TEXT DEFAULT ''")
             print('[db] ensure: added server/ftp/nick columns', flush=True)
+        if 'cfg' not in cols:
+            db.execute("ALTER TABLE shop_orders ADD COLUMN cfg TEXT DEFAULT ''")
+            print('[db] ensure: added cfg column', flush=True)
         db.commit()
         print('[db] ensure_shop_schema OK, shop_orders rows:',
               db.execute('SELECT COUNT(*) FROM shop_orders').fetchone()[0], flush=True)
@@ -1737,7 +1757,7 @@ async def cmd_orders(message: Message):
             'SELECT id, uname, item_name, qty, sum, method, status, ts FROM shop_orders ORDER BY id DESC LIMIT 15').fetchall())
     if not rows:
         return await message.answer('Заказов пока нет.\n\n👑 Подсказка: когда клиент оформит заказ — он придёт тебе в лс с кнопками ✅/❌. Жми ✅ — автозаливка .amx запустится сама.')
-    ml = {'sbp': '🏦', 'stars': '⭐', 'nft': '💎'}
+    ml = {'sbp': '🏦', 'stars': '⭐', 'nft': '💎', 'balance': '💰', 'install': '🖥️', 'install_free': '✅'}
     sl = {'new': '🆕новый', 'invoice': '⭐счёт выслан', 'paid': '✅оплачен', 'deny': '❌отказ'}
     lines = []
     for rid, un, nm, q, s, mm, st, ts in rows:
@@ -1779,6 +1799,17 @@ async def on_successful_payment(message: Message):
             'INSERT INTO history(key, role, content, ts) VALUES(?,?,?,?)',
             (f'shop_uid_{message.from_user.id}', 'system', f'оплатил заказ #{oid} звёздами ({sp.total_amount} XTR)', time.time()))
         db.commit()
+        row = await asyncio.to_thread(
+            lambda: db.execute('SELECT item_name, qty, sum, user_id FROM shop_orders WHERE id=?', (int(oid),)).fetchone())
+        if row:
+            shop_log('ORDER-PAID-STARS', row[3], f'@{message.from_user.username or ""}', f'#{oid} {row[0]} x{row[1]} = {row[2]} RUB')
+            bump_stats(row[3], row[2])
+            push_user_orders(row[3])
+            await notify_order_task(int(oid), int(row[3]), row[0], row[1], row[2])
+        try:
+            await deliver_shop_file(int(oid), int(row[3]), row[0]) if row else None
+        except Exception as e:
+            print('[stars deliver]', repr(e)[:120], flush=True)
     try:
         m = await message.reply(
             f'⭐ Оплата получена! Заказ #{oid or "?"} оплачен.\n'
@@ -1891,14 +1922,90 @@ def trigger_amx_deploy(order_id):
         return False
 
 AMX_BY_ITEM = {
-    'mod_nezado_16': 'nezado_16.amx',
+    'mod_nezado_16': 'ZX_PREMIUM.amx',   # ZX Premium — актуальный мод (компилится build_zx)
     'mod_blr_2025': 'blackrussia_2025.amx',
     'launcher_pro': 'nedano_launcher.amx',
     'exclusive': 'nedano_exclusive.amx',
     'hosting_setup': '',  # клиентский .amx — овнер докладывает файл перед ✅ (или берём последний загруженный)
 }
 
+# товары, которые собираются из ZX-исходника (build_zx.yml)
+ZX_BUILD_ITEMS = {'mod_nezado_16'}
+
+def trigger_zx_build(order_id):
+    """Оплачен ZX-заказ → пишем build_order.json в release shopdeploy и запускаем build_zx.yml.
+    Воркфлоу сам скомпилит мод с настройками клиента и зальёт .amx в shopamx."""
+    try:
+        row = db.execute('SELECT user_id, item_id, item_name, server, nick FROM shop_orders WHERE id=?',
+                         (order_id,)).fetchone()
+        if not row:
+            return False
+        payload = {'order_id': order_id, 'user_id': row[0], 'item_id': row[1],
+                   'item_name': row[2], 'server': row[3], 'nick': row[4],
+                   'cfg': {'srvName': '', 'bonusMoney': '', 'bonusLvl': ''}}
+        # настройки из заявки (cfg строка вида "Название: X | Бонус: 500000₽/3lvl | ...")
+        cfg_txt = db.execute('SELECT cfg FROM shop_orders WHERE id=?', (order_id,)).fetchone()
+        if cfg_txt and cfg_txt[0]:
+            m = re.search(r'Название:\s*([^|]*)\|\s*Бонус:\s*(\d+)[^/]*/(\d+)', cfg_txt[0])
+            if m:
+                payload['cfg'] = {'srvName': m.group(1).strip(), 'bonusMoney': m.group(2), 'bonusLvl': m.group(3)}
+        st, rel = gh_req('GET', '/releases/tags/shopdeploy')
+        if st != 200:
+            st, rel = gh_req('POST', '/repos/NedoPon/pizdunai/releases',
+                             body={'tag_name': 'shopdeploy', 'name': 'shop deploy', 'body': 'заявки на сборку/заливку'})
+            if st not in (200, 201):
+                print('[zx] release create err', st, flush=True)
+                return False
+        for a in rel.get('assets', []):
+            if a['name'] == 'build_order.json':
+                gh_req('DELETE', f"/releases/assets/{a['id']}")
+        data = json.dumps(payload, ensure_ascii=False).encode()
+        url = (f"https://uploads.github.com/repos/NedoPon/pizdunai/releases/"
+               f"{rel['id']}/assets?name=build_order.json")
+        st, d = gh_req('POST', url, body=data, ctype='application/json')
+        if st != 201:
+            print('[zx] asset err', st, str(d)[:120], flush=True)
+            return False
+        st2, _ = gh_req('POST', '/repos/NedoPon/pizdunai/actions/workflows/build_zx.yml/dispatches',
+                        body={'ref': 'main'})
+        print('[zx] dispatch', st2, flush=True)
+        return st2 == 204
+    except Exception as e:
+        print('[zx] exc', e, flush=True)
+        return False
+
+def maybe_start_build(order_id):
+    """Если товар заказа собирается из ZX-исходника — запустить сборку."""
+    try:
+        row = db.execute('SELECT item_id FROM shop_orders WHERE id=?', (order_id,)).fetchone()
+        if row and row[0] in ZX_BUILD_ITEMS:
+            return trigger_zx_build(order_id)
+    except Exception as e:
+        print('[zx] maybe exc', e, flush=True)
+    return False
+
 # ---- кнопки овнера: подтвердить/отказать ----
+async def notify_order_task(order_id, uid, item_name, qty, summ, extra=''):
+    """После подтверждения оплаты: клиенту и овнеру уходит задача с понятным планом."""
+    try:
+        await bot_inst.send_message(
+            int(uid),
+            f'✅ <b>Оплата заказа #{order_id} подтверждена!</b>\n\n'
+            f'🛒 {item_name} ×{qty} — {summ} ₽\n\n'
+            f'📋 <b>Что дальше:</b> овнер уже собирает твой заказ и пришлёт файл сюда. '
+            f'Если заказ с установкой — зальём на твой сервер автоматически.' + (extra or ''))
+    except Exception as e:
+        print('[notify client]', repr(e)[:120], flush=True)
+    try:
+        await deliver_owner(
+            f'📋 <b>ЗАДАЧА ПО ЗАКАЗУ #{order_id}</b> (оплачен)\n'
+            f'{item_name} ×{qty} — {summ} ₽\n\n'
+            f'1) Собери/подготовь товар\n'
+            f'2) /orders → заказ → 📦 Выдать файл (бот сам отправит .amx клиенту)\n'
+            f'3) Если заказ с FTP — жми ✅ для автозаливки на сервер')
+    except Exception:
+        pass
+
 @dp.callback_query(F.data.startswith('shopok:'))
 async def cb_shop_ok(cb: CallbackQuery):
     uname = (cb.from_user.username or '').lower() if cb.from_user else ''
@@ -1907,28 +2014,51 @@ async def cb_shop_ok(cb: CallbackQuery):
     _, oid, uid = cb.data.split(':')
     await asyncio.to_thread(db.execute, "UPDATE shop_orders SET status='paid' WHERE id=?", (int(oid),))
     db.commit()
-    await cb.answer('Оплачено — запускаю автозаливку')
-    # если в заказе есть FTP → овнеру делать нечего: бот сам зальёт .amx клиенту
+    await cb.answer('Оплачено')
     row = await asyncio.to_thread(
-        lambda: db.execute('SELECT server, ftp, item_id FROM shop_orders WHERE id=?', (int(oid),)).fetchone())
+        lambda: db.execute('SELECT server, ftp, item_id, item_name, qty, sum FROM shop_orders WHERE id=?', (int(oid),)).fetchone())
     deployed = False
-    if row and row[1]:  # ftp есть
+    if row and row[1]:  # ftp есть → бот сам заливает .amx
         deployed = await asyncio.to_thread(trigger_amx_deploy, int(oid))
-    if deployed:
-        try:
-            await cb.message.edit_reply_markup(reply_markup=None)
-            await deliver_owner(f'🚀 Автозаливка заказа #{oid} запущена (бот заливает .amx, отчёт придёт сюда).')
-        except Exception:
-            pass
-    else:
-        try:
-            await bot_inst.send_message(int(uid), f'✅ Овнер подтвердил оплату заказа #{oid}. Напиши ему @nezadanoxz — выдаст товар.')
-        except Exception:
-            pass
-        try:
-            await cb.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+    item_name = row[3] if row else 'товар'
+    qty = row[4] if row else 1
+    summ = row[5] if row else 0
+    built = await asyncio.to_thread(maybe_start_build, int(oid))
+    await notify_order_task(int(oid), int(uid), item_name, qty, summ,
+                            '\n🔨 Сборка мода уже запущена — файл придёт сюда сам.' if built else
+                            ('\n🚀 Автозаливка на сервер уже запущена.' if deployed else ''))
+    # выдаём файл покупателю, если он есть в релизе shopamx
+    try:
+        await deliver_shop_file(int(oid), int(uid), item_name)
+    except Exception as e:
+        print('[deliver after ok]', repr(e)[:120], flush=True)
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+async def deliver_shop_file(order_id, uid, item_name):
+    """Отправляет покупателю готовый файл товара из release shopamx (если загружен)."""
+    row = await asyncio.to_thread(
+        lambda: db.execute('SELECT item_id FROM shop_orders WHERE id=?', (order_id,)).fetchone())
+    amx_name = AMX_BY_ITEM.get(row[0] if row else '', '')
+    if not amx_name:
+        return False
+    st, rel = await asyncio.to_thread(gh_req, 'GET', '/releases/tags/shopamx')
+    if st != 200:
+        return False
+    for a in rel.get('assets', []):
+        if a['name'] == amx_name:
+            data = urllib.request.urlopen(
+                urllib.request.Request(a['url'], headers={
+                    'Authorization': 'token ' + GITHUB_TOKEN, 'User-Agent': 'nedano',
+                    'Accept': 'application/octet-stream'}), timeout=120).read()
+            await bot_inst.send_document(
+                uid, BufferedInputFile(data, filename=amx_name),
+                caption=f'📦 Твой заказ #{order_id}: {item_name}\n\nМод скомпилирован и готов к заливке. '
+                        f'База данных и инструкция придут следом от овнера.')
+            return True
+    return False
 
 @dp.callback_query(F.data.startswith('shopno:'))
 async def cb_shop_no(cb: CallbackQuery):
@@ -2124,20 +2254,20 @@ async def on_other(message: Message):
                     cfg_extra = f'\n⚙️ <b>Компиляция/настройка:</b> {str(data.get("cfg"))[:300]}'
                 cur = await asyncio.to_thread(
                     db.execute,
-                    'INSERT INTO shop_orders(user_id, uname, item_id, item_name, qty, sum, method, ts) VALUES(?,?,?,?,?,?,?,?)',
-                    (uid, uname, str(data.get('item', ''))[:60], item_name, qty, summ, 'balance', time.time()))
+                    'INSERT INTO shop_orders(user_id, uname, item_id, item_name, qty, sum, method, cfg, ts) VALUES(?,?,?,?,?,?,?,?,?)',
+                    (uid, uname, str(data.get('item', ''))[:60], item_name, qty, summ, 'balance',
+                     str(data.get('cfg') or '')[:500], time.time()))
                 db.commit()
                 oid = cur.lastrowid
-                bump_stats(uid, summ)
-                push_user_orders(uid)
-                await deliver_owner(
-                    f'🛒 ЗАКАЗ #{oid} — ОПЛАТА С БАЛАНСА\n{item_name} ×{qty} — {summ} ₽\n'
-                    f'От: {uname} (id {uid})' + cfg_extra +
-                    f'\nБаланс списан автоматически. Выдай товар (или жми ✅ для автозаливки если есть ftp).',
-                    kb=None)
+                await asyncio.to_thread(bump_stats, uid, summ)
+                await asyncio.to_thread(push_user_orders, uid)
+                bal_now = await asyncio.to_thread(get_balance, uid)
                 m = await message.answer(
-                    f'✅ С баланса списано {summ} ₽. Заказ #{oid} у овнеру — выдаст товар. Баланс: {get_balance(uid)} ₽')
+                    f'✅ С баланса списано {summ} ₽ (остаток {bal_now} ₽).\n'
+                    f'Заказ #{oid} оплачен и ушёл овнеру — он соберёт и пришлёт файл сюда.')
                 remember_bot_message(message.chat.id, m.message_id)
+                await notify_order_task(oid, uid, item_name, qty, summ)
+                await deliver_shop_file(oid, uid, item_name)
             except Exception as e:
                 print('[buy balance]', repr(e)[:150], flush=True)
             return
@@ -2152,12 +2282,13 @@ async def on_other(message: Message):
                             'install': '🖥️ Заливка (услуга)', 'install_free': '✅ Заливка (в комплекте)'}.get(method, method)
             cur = await asyncio.to_thread(
                 db.execute,
-                'INSERT INTO shop_orders(user_id, uname, item_id, item_name, qty, sum, method, server, ftp, nick, ts) '
-                'VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                'INSERT INTO shop_orders(user_id, uname, item_id, item_name, qty, sum, method, server, ftp, nick, cfg, ts) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                 (uid, uname, str(data.get('item', ''))[:60], item_name, qty, summ, method,
                  str(data.get('server') or '')[:60],
                  str(data.get('ftp') or '')[:300],
                  str(data.get('nick') or '')[:60],
+                 str(data.get('cfg') or '')[:500],
                  time.time()))
             db.commit()
             order_id = cur.lastrowid
