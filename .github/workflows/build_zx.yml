@@ -19,3 +19,4 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
           OWNER_CHAT_ID: "7982780883"
+          ZX_SELFTEST: ${{ vars.ZX_SELFTEST || '0' }}
