@@ -1,0 +1,38 @@
+name: build_apk
+on:
+  workflow_dispatch: {}
+concurrency:
+  group: build_apk
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install android build tools (zipalign/apksigner)
+        run: |
+          $bt = "$env:GITHUB_WORKSPACE\bt"
+          New-Item -ItemType Directory -Force -Path "$bt\lib" | Out-Null
+          Invoke-WebRequest -Uri "https://dl.google.com/android/repository/build-tools_r34-windows.zip" -OutFile "$env:GITHUB_WORKSPACE\bt.zip"
+          Expand-Archive -Path "$env:GITHUB_WORKSPACE\bt.zip" -DestinationPath "$env:GITHUB_WORKSPACE\btout" -Force
+          $src = Get-ChildItem "$env:GITHUB_WORKSPACE\btout" -Directory | Select-Object -First 1
+          Copy-Item "$($src.FullName)\zipalign.exe" "$bt\zipalign.exe"
+          Copy-Item "$($src.FullName)\lib\apksigner.jar" "$bt\lib\apksigner.jar"
+          echo "BUILD_TOOLS=$bt" >> $env:GITHUB_ENV
+      - name: compile launcher APK and deliver
+        run: python -X utf8 build_apk.py
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          OWNER_CHAT_ID: "7982780883"
+          AI_API_KEY: ${{ secrets.API_KEY }}
+          KS_BASE64: ${{ secrets.KS_BASE64 }}
+          APK_SELFTEST: ${{ vars.APK_SELFTEST || '0' }}
