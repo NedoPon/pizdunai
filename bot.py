@@ -723,10 +723,8 @@ def is_addressed(message: Message) -> bool:
     ct = message.chat.type
     if ct == ChatType.PRIVATE:
         return True
-    # Алмата — всегда «адресован» (оскал-режим без триггера)
-    if is_vip(message):
-        return True
-    # сообщения от других БОТОВ (Феликс и пр.) не триггерят — ТГ их и не доставляет в privacy-off без allow
+    # в группах — ТОЛЬКО по явному адресу: «джбт» / @юзернейм / реплай на сообщение бота.
+    # Никаких исключений (Алмата тоже пишет «джбт», иначе бот молчит).
     if message.reply_to_message and message.reply_to_message.from_user:
         if message.reply_to_message.from_user.id == BOT_ID:
             return True
@@ -2224,12 +2222,17 @@ async def on_text(message: Message):
         if message.from_user:
             upsert_member(message.chat.id, message.from_user)
         add_chat_log(message.chat.id, name or 'чел', text)
+        # в группах всё ниже — только по «джбт»/@юзернейму/реплаю (is_addressed)
         if is_members_request(text):
+            if not is_addressed(message):
+                return
             roster = await build_full_roster(message)
             m = await message.reply(roster)
             remember_bot_message(message.chat.id, m.message_id)
             return
         if is_delete_request(text):
+            if not is_addressed(message):
+                return
             await do_delete(message)
             return
         # генерация картинок и музыка: в группе только по триггеру
@@ -2273,6 +2276,8 @@ async def on_text(message: Message):
             return
         tt = is_troll_toggle(text)
         if tt is not None:
+            if not is_addressed(message):
+                return  # «троль вкл» без «джбт» в группе игнорим
             uname = (message.from_user.username or '').lower() if message.from_user else ''
             if uname in OWNER_USERNAMES:
                 TROLL_MODE[message.chat.id] = (tt == 'on')
