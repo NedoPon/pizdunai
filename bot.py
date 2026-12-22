@@ -1416,8 +1416,10 @@ def _music_kb(key, tracks, page, total):
 async def on_ym_nav(cb: CallbackQuery):
     """Стрелки: подгружаем страницу из Яндекса и перерисовываем список."""
     try:
-        _, key, page = cb.data.split(':')
-        page = int(page)
+        # формат: ymnav:<chat_id>:<msg_id>:<page> (key содержит ':')
+        _, cid, mid, page_s = cb.data.split(':')
+        key = f'{cid}:{mid}'
+        page = int(page_s)
         st = _music_pages.get(key)
         if not st:
             await cb.answer('Поиск устарел — запроси заново.', show_alert=True)
@@ -1436,6 +1438,7 @@ async def on_ym_nav(cb: CallbackQuery):
                 return
             st['tracks_cache'][page] = tracks
         st['page'] = page
+        st['tracks'] = tracks  # текущая страница для выбора треков
         kb = _music_kb(key, tracks, page, st['total'])
         try:
             await cb.message.edit_reply_markup(reply_markup=kb)
@@ -1452,7 +1455,9 @@ async def on_ym_nav(cb: CallbackQuery):
 async def on_ym_pick(cb: CallbackQuery):
     """Выбор трека: качаем ПОЛНЫЙ mp3 и шлём аудио."""
     try:
-        _, key, idx = cb.data.split(':')
+        # формат: ym:<chat_id>:<msg_id>:<idx> (key содержит ':')
+        _, cid, mid, idx = cb.data.split(':')
+        key = f'{cid}:{mid}'
         st = _music_pages.get(key)
         if not st:
             await cb.answer('Поиск устарел — запроси заново.', show_alert=True)
