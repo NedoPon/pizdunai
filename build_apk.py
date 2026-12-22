@@ -119,12 +119,29 @@ if not base_asset:
         tg(OWNER_CHAT, msg)
     sys.exit(1)
 
-r = urllib.request.Request(base_asset['url'], headers={
-    'Authorization': 'token ' + TOKEN, 'User-Agent': 'nedano',
-    'Accept': 'application/octet-stream'})
-with open(base_zip, 'wb') as f:
-    for chunk in iter(lambda: urllib.request.urlopen(r, timeout=600).read(1 << 20), b''):
-        f.write(chunk)
+def gh_download_asset(url, dest, timeout=900):
+    """Asset API: первый хоп с токеном -> 302 на S3 (без токена, иначе цикл)."""
+    r = urllib.request.Request(url, headers={
+        'Authorization': 'token ' + TOKEN, 'User-Agent': 'nedano',
+        'Accept': 'application/octet-stream'})
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+    op = urllib.request.build_opener(NoRedirect)
+    try:
+        op.open(r, timeout=timeout)
+        raise RuntimeError('expected 302, got direct body')
+    except urllib.error.HTTPError as e:
+        if e.code not in (301, 302, 303, 307):
+            raise
+        loc = e.headers.get('Location')
+    r2 = urllib.request.Request(loc, headers={'User-Agent': 'nedano',
+        'Accept': 'application/octet-stream'})
+    with open(dest, 'wb') as f:
+        for chunk in iter(lambda: urllib.request.urlopen(r2, timeout=timeout).read(1 << 20), b''):
+            f.write(chunk)
+
+gh_download_asset(base_asset['url'], base_zip)
 print('base downloaded:', os.path.getsize(base_zip), 'bytes', flush=True)
 
 # ---------- распаковка ----------
