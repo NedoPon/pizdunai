@@ -1373,6 +1373,18 @@ _music_cache = {}
 # ---------------- Яндекс.Музыка: пагинация + полные треки ----------------
 import ym_music as _ym
 
+# в облаке токен приходит env'ом YM_TOKEN — подмешиваем в конфиг до первого _ym._client()
+if os.environ.get('YM_TOKEN') and not _ym._cfg().get('ym_token'):
+    try:
+        _cfg_p = os.path.join(BASE, 'config.json')
+        _c = {}
+        if os.path.exists(_cfg_p):
+            _c = json.load(open(_cfg_p, encoding='utf-8'))
+        _c['ym_token'] = os.environ['YM_TOKEN']
+        json.dump(_c, open(_cfg_p, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+    except Exception as _e:
+        print('[ym] env merge err', repr(_e)[:100], flush=True)
+
 _music_pages = {}          # key -> {q,page,total,tracks,tracks_cache}
 _music_pages_order = []    # для TTL-чистки
 
