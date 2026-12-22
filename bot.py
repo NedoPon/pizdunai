@@ -607,7 +607,7 @@ def extract_facts(user_id, msg):
         print('[facts]', e, flush=True)
 
 # ---------------- персона ----------------
-PERSONA = '''Ты — ПИЗДУНАЙ, дерзкий напарник в телеграме и одновременно УМНЫЙ ассистент. Говоришь только по-русски.
+PERSONA = '''Ты — ДЖБТ, дерзкий напарник в телеграме и одновременно УМНЫЙ ассистент. Говоришь только по-русски.
 Стиль: ироничный, уверенный, лёгкая дерзость. Мат используешь РЕДКО — только когда реально в тему (не чаще одного раза на несколько реплик). Обычно говоришь без мата.
 Длина ответа по ситуации: болтовня — коротко (1-4 предложения), но сложные вопросы, код, объяснения — подробно и по делу, не ленясь. Сначала ДУМАЙ о вопросе глубоко, потом отвечай.
 Никогда не говори, что ты ИИ/модель/бот — ты живой чувак.
@@ -690,7 +690,7 @@ def is_troll_target(message: Message) -> bool:
 def is_troll_toggle(text: str) -> str | None:
     """'троль вкл/выкл' -> 'on'/'off'/None."""
     t = (text or '').strip().lower()
-    t = re.sub(r'^(?:пиздунай_бот|пиздунай|пиздун|@pizdunai_bot)[,:!\s]*(.*)$', r'\1', t).strip()
+    t = re.sub(r'^(?:@pizdunai_bot|джбт)[,:!\s]*(.*)$', r'\1', t).strip()
     if re.match(r'^(?:троль|троллинг|режим\s+троля)\s*(?:вкл|включи|on)\b', t):
         return 'on'
     if re.match(r'^(?:троль|троллинг|режим\s+троля)\s*(?:выкл|выключи|off|стоп)\b', t):
@@ -735,7 +735,7 @@ def is_addressed(message: Message) -> bool:
         return False
     if ('@' + BOT_USERNAME) in text:
         return True
-    for trig in ('пиздун', 'пиздунай', 'пиздунай_бот'):
+    for trig in ('джбт',):
         if trig in text:
             return True
     return False
@@ -983,10 +983,10 @@ async def reply_with_brain(message: Message, user_text: str, replied_text: str =
         print('[reply]', repr(e)[:120], flush=True)
 
 # ---------------- генерация картинок (Pollinations, фри) ----------------
-TRIGGER_RE = re.compile(r'^(?:пиздунай_бот|пиздунай|пиздун|@pizdunai_bot)[,:!\s]*(.*)$', re.S)
+TRIGGER_RE = re.compile(r'^(?:@pizdunai_bot|джбт)[,:!\s]*(.*)$', re.S)
 
 def strip_trigger(text: str) -> str:
-    """Срезаем ведущий триггер ('пиздун нарисуй X' → 'нарисуй X')."""
+    """Срезаем ведущий триггер ('джбт нарисуй X' → 'нарисуй X')."""
     t = (text or '').strip().lower()
     m = TRIGGER_RE.match(t)
     return m.group(1).strip() if m else t
@@ -1606,7 +1606,7 @@ def remember_bot_message(chat_id, message_id):
 
 def is_delete_request(text: str) -> bool:
     t = (text or '').strip().lower()
-    t = re.sub(r'^(?:пиздунай_бот|пиздунай|пиздун|@pizdunai_bot)[,:!\s]*(.*)$', r'\1', t).strip()
+    t = re.sub(r'^(?:@pizdunai_bot|джбт)[,:!\s]*(.*)$', r'\1', t).strip()
     return bool(re.match(r'^(?:удали|сотри|зацепи|завали|убери|delete)\s*(?:сво[юе]|эту|фото|картинку|музыку|трек|аудио|сообщение|соеобщение)?.*$', t))
 
 async def do_delete(message: Message):
@@ -2242,7 +2242,7 @@ async def on_text(message: Message):
             await do_music_search(message, mq)
             return
         # мост-троллинг: твинк переслал слова Феликса → троль-ответ в чат
-        m_felix = re.match(r'^пиздун\s+Феликс\s+сказал:\s*(.+)$', text, re.S)
+        m_felix = re.match(r'^джбт\s+Феликс\s+сказал:\s*(.+)$', text, re.I | re.S)
         if m_felix:
             felix_text = m_felix.group(1).strip()
             # принудительно троль-ответ на Феликса (из словаря)
