@@ -15,9 +15,13 @@ _state = {'client': None, 'err': None}
 def _cfg():
     p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.json')
     try:
-        return json.load(open(p, encoding='utf-8'))
+        cfg = json.load(open(p, encoding='utf-8'))
     except Exception:
-        return {}
+        cfg = {}
+    env_tok = os.environ.get('YM_TOKEN')
+    if env_tok and not cfg.get('ym_token'):
+        cfg['ym_token'] = env_tok
+    return cfg
 
 def ym_ready() -> bool:
     return bool(_cfg().get('ym_token'))
