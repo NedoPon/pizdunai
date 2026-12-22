@@ -1329,7 +1329,27 @@ def search_music(query: str):
     return results[:8]
 
 async def do_music_search(message: Message, query: str):
-    """Поиск: показывает inline-кнопки с треками; выбор → кидаем превью."""
+    """Поиск музыки: Яндекс.Музыка (Плюс) → список со стрелками; фоллбек iTunes/Deezer превью."""
+    if _ym.ym_ready():
+        tracks, err = await asyncio.get_event_loop().run_in_executor(None, _ym.ym_search, query, 0)
+        if tracks is None:
+            m = await message.reply(f'⚠️ Яндекс.Музыка не отвечает: {err}\nИщу в запасных источниках…')
+            remember_bot_message(message.chat.id, m.message_id)
+        elif not tracks:
+            m = await message.reply('Ничего не нашёл в Яндекс.Музыке. Попробуй по-другому назвать.')
+            remember_bot_message(message.chat.id, m.message_id)
+            return
+        else:
+            key = f'{message.chat.id}:{message.message_id}'
+            total = int(err or len(tracks))
+            _music_pages[key] = {'q': query, 'page': 0, 'total': total,
+                                 'tracks': tracks, 'tracks_cache': {0: tracks}}
+            _music_pages_ttl(key)
+            kb = _music_kb(key, tracks, 0, total)
+            m = await message.reply(f'🎵 <b>Яндекс.Музыка</b> — «{query}» ({total} всего)\nНажми трек — скину целиком.', reply_markup=kb)
+            remember_bot_message(message.chat.id, m.message_id)
+            return
+    # фоллбек: старый поиск превью
     await message.chat.do('typing')
     loop = asyncio.get_event_loop()
     tracks = await loop.run_in_executor(None, search_music, query)
@@ -1350,43 +1370,110 @@ async def do_music_search(message: Message, query: str):
 
 _music_cache = {}
 
-async def on_music_pick(cb):
-    """callback: юзер выбрал трек → качаем превью и шлём."""
+# ---------------- Яндекс.Музыка: пагинация + полные треки ----------------
+import ym_music as _ym
+
+_music_pages = {}          # key -> {q,page,total,tracks,tracks_cache}
+_music_pages_order = []    # для TTL-чистки
+
+MUS_PER_PAGE = 8
+MUS_MAX_PAGES = 20         # ~160 треков максимум листать
+
+def _music_pages_ttl(key):
+    _music_pages_order.append(key)
+    while len(_music_pages_order) > 200:
+        old = _music_pages_order.pop(0)
+        _music_pages.pop(old, None)
+
+def _music_kb(key, tracks, page, total):
+    btns = []
+    for i, t in enumerate(tracks):
+        label = f'{t["dur"]} · {t["artist"]} — {t["track"]}'[:64]
+        btns.append([InlineKeyboardButton(text=label, callback_data=f'ym:{key}:{i}')])
+    maxp = min(MUS_MAX_PAGES, max(0, (total - 1) // MUS_PER_PAGE))
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text='⬅️', callback_data=f'ymnav:{key}:{page-1}'))
+    nav.append(InlineKeyboardButton(text=f'{page+1}/{maxp+1}', callback_data='ymnoop'))
+    if page < maxp:
+        nav.append(InlineKeyboardButton(text='➡️', callback_data=f'ymnav:{key}:{page+1}'))
+    if nav:
+        btns.append(nav)
+    return InlineKeyboardMarkup(inline_keyboard=btns)
+
+async def on_ym_nav(cb: CallbackQuery):
+    """Стрелки: подгружаем страницу из Яндекса и перерисовываем список."""
     try:
-        _, mid, idx = cb.data.split(':')
-        tracks = _music_cache.get(mid, [])
-        i = int(idx)
-        if not tracks or i >= len(tracks):
-            await cb.answer('Трек устарел, ищи заново.', show_alert=True)
+        _, key, page = cb.data.split(':')
+        page = int(page)
+        st = _music_pages.get(key)
+        if not st:
+            await cb.answer('Поиск устарел — запроси заново.', show_alert=True)
             return
-        t = tracks[i]
-        await cb.answer()
-        await cb.message.chat.do('upload_document')
-        loop = asyncio.get_event_loop()
-        if t.get('preview'):
-            audio_data = await loop.run_in_executor(
-                None, lambda: urllib.request.urlopen(t['preview'], timeout=60).read())
-            af = io.BytesIO(audio_data)
-            af.name = (t['artist'][:20] + ' - ' + t['track'][:30] + '.mp3').replace(' ', '_')
-            m = await cb.message.reply_audio(BufferedInputFile(af.getvalue(), filename=af.name), title=t['track'][:60],
-                performer=t['artist'][:60],
-                caption=f'🎵 {t["artist"]} — {t["track"]}' + (f' ({t["year"]})' if t.get("year") else ''))
-            remember_bot_message(cb.message.chat.id, m.message_id)
-        elif t.get('art'):
-            art = await loop.run_in_executor(
-                None, lambda: urllib.request.urlopen(t['art'], timeout=30).read())
-            pf = io.BytesIO(art)
-            pf.name = 'cover.jpg'
-            m = await cb.message.reply_photo(BufferedInputFile(pf.getvalue(), filename='cover.jpg'),
-                caption=f'🎵 {t["artist"]} — {t["track"]}')
-            remember_bot_message(cb.message.chat.id, m.message_id)
+        if st['tracks_cache'].get(page):
+            tracks = st['tracks_cache'][page]
         else:
-            m = await cb.message.reply(f'🎵 {t["artist"]} — {t["track"]} (превью нет)')
-            remember_bot_message(cb.message.chat.id, m.message_id)
-    except Exception as e:
-        print('[music pick]', e, flush=True)
+            await cb.answer('Ищу…')
+            await cb.message.chat.do('typing')
+            tracks, err = await asyncio.get_event_loop().run_in_executor(None, _ym.ym_search, st['q'], page)
+            if tracks is None:
+                await cb.answer('Яндекс не отвечает: ' + str(err)[:80], show_alert=True)
+                return
+            if not tracks:
+                await cb.answer('На этой странице пусто.', show_alert=True)
+                return
+            st['tracks_cache'][page] = tracks
+        st['page'] = page
+        kb = _music_kb(key, tracks, page, st['total'])
         try:
-            await cb.answer('Ошибка, попробуй ещё раз.', show_alert=True)
+            await cb.message.edit_reply_markup(reply_markup=kb)
+        except Exception:
+            pass
+        await cb.answer()
+    except Exception as e:
+        print('[ym nav]', repr(e)[:150], flush=True)
+        try:
+            await cb.answer('Ошибка, попробуй ещё.', show_alert=True)
+        except Exception:
+            pass
+
+async def on_ym_pick(cb: CallbackQuery):
+    """Выбор трека: качаем ПОЛНЫЙ mp3 и шлём аудио."""
+    try:
+        _, key, idx = cb.data.split(':')
+        st = _music_pages.get(key)
+        if not st:
+            await cb.answer('Поиск устарел — запроси заново.', show_alert=True)
+            return
+        t = st['tracks'][int(idx)]
+        await cb.answer('Качаю полный трек…')
+        await cb.message.chat.do('upload_document')
+        data, status, meta = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: _ym.ym_download(t['id']))
+        if not data:
+            m = await cb.message.reply(f'⚠️ Не смог скачать (может, там только для Плюса): {status}')
+            remember_bot_message(cb.message.chat.id, m.message_id)
+            return
+        fname = (meta['artist'][:24] + ' - ' + meta['track'][:40] + '.mp3').replace(' ', '_')
+        fname = re.sub(r'[^\w\.\-]', '', fname, flags=re.A) or 'track.mp3'
+        af = io.BytesIO(data)
+        af.name = fname
+        thumb = None
+        try:
+            cv = await asyncio.get_event_loop().run_in_executor(
+                None, lambda: urllib.request.urlopen(meta['cover'], timeout=15).read())
+            thumb = BufferedInputFile(cv, filename='cover.jpg')
+        except Exception:
+            pass
+        m = await cb.message.reply_audio(
+            BufferedInputFile(af.getvalue(), filename=fname),
+            title=(meta['track'] or 'Трек')[:60], performer=(meta['artist'] or '?')[:60],
+            thumbnail=thumb, caption='🎵 Полный трек из Яндекс.Музыки')
+        remember_bot_message(cb.message.chat.id, m.message_id)
+    except Exception as e:
+        print('[ym pick]', repr(e)[:200], flush=True)
+        try:
+            await cb.answer('Ошибка скачивания, попробуй другой трек.', show_alert=True)
         except Exception:
             pass
 
@@ -1566,6 +1653,18 @@ dp = Dispatcher()
 @dp.callback_query(F.data.startswith('mus:'))
 async def cb_music(cb: CallbackQuery):
     await on_music_pick(cb)
+
+@dp.callback_query(F.data.startswith('ymnav:'))
+async def cb_ym_nav(cb: CallbackQuery):
+    await on_ym_nav(cb)
+
+@dp.callback_query(F.data.startswith('ym:'))
+async def cb_ym_pick(cb: CallbackQuery):
+    await on_ym_pick(cb)
+
+@dp.callback_query(F.data == 'ymnoop')
+async def cb_ym_noop(cb: CallbackQuery):
+    await cb.answer()
 
 @dp.message(F.photo)
 async def on_photo(message: Message):
